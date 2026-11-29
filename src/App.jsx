@@ -4831,8 +4831,9 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
     try {
       const { data: existing } = await supabase.from('event_absences').select('id').eq('event_activity_id', activity.id).eq('student_id', studentId).maybeSingle();
       let kickErr;
-      if (existing) ({ error: kickErr } = await supabase.from('event_absences').update({ is_absent: true, absence_status: status }).eq('id', existing.id));
-      else          ({ error: kickErr } = await supabase.from('event_absences').insert({ event_activity_id: activity.id, student_id: studentId, is_absent: true, absence_status: status }));
+      // school_id is required by the table's row-level security policy
+      if (existing) ({ error: kickErr } = await supabase.from('event_absences').update({ absence_status: status }).eq('id', existing.id));
+      else          ({ error: kickErr } = await supabase.from('event_absences').insert({ event_activity_id: activity.id, student_id: studentId, absence_status: status, school_id: user.school_id }));
       if (kickErr) throw kickErr;
       setStudentRoster(prev => prev.filter(s => s.id !== studentId));
       setEventAbsentees(prev => [...prev, { id: studentId, status }]);
