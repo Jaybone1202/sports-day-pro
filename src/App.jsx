@@ -3717,6 +3717,9 @@ const StaffDashboardMenu = ({ user, showToast, houseColors, schoolRecords, onSel
           const preferred = eData.find(e => e.id === saved) || eData.find(e => e.is_active) || eData[0];
           setSelectedEventId(preferred.id);
           localStorage.setItem('sdp-staff-event', preferred.id);
+        } else {
+          setSelectedEventId('');
+          setIsLoading(false);
         }
         const { data: tData } = await supabase.from('trials').select('id, name, trial_date').eq('school_id', user.school_id).order('trial_date', { ascending: false });
         if (tData && tData.length > 0) { setAllTrials(tData); setSelectedTrialId(tData[0].id); }
@@ -3736,27 +3739,34 @@ const StaffDashboardMenu = ({ user, showToast, houseColors, schoolRecords, onSel
 
   useEffect(() => {
     if (mode !== 'events' || !selectedEventId) return;
+    // Wait for the event's settings: without staff_see_all we can't tell whether to filter, and
+    // showing everything first made every activity flash up before the staff member's own appeared
+    const eventMeta = allEvents.find(e => e.id === selectedEventId);
+    if (!eventMeta) { setIsLoading(true); return; }
+    let cancelled = false; // a newer load replaces this one, so an older unfiltered list can't land last
     const fetchActivities = async () => {
       setIsLoading(true);
       try {
         const { data, error } = await supabase.from('event_activities').select('*').eq('event_id', selectedEventId);
         if (error) throw error;
         let visible = data || [];
-        const eventMeta = allEvents.find(e => e.id === selectedEventId);
-        if (eventMeta && !eventMeta.staff_see_all && user.role !== 'organiser') {
-          const { data: assignData } = await supabase.from('activity_assignments').select('event_activity_id').eq('staff_id', user.id);
+        if (!eventMeta.staff_see_all && user.role !== 'organiser') {
+          const { data: assignData, error: assignErr } = await supabase.from('activity_assignments').select('event_activity_id').eq('staff_id', user.id);
+          if (assignErr) throw assignErr;
           const assignedIds = new Set((assignData || []).map(a => a.event_activity_id));
           visible = visible.filter(a => assignedIds.has(a.id));
         }
+        if (cancelled) return;
         const ageNum = ag => parseInt((ag || '').match(/\d+/)?.[0] || '999', 10);
         const genderOrder = g => /^(boys|male)/i.test(g || '') ? 0 : /^(girls|female)/i.test(g || '') ? 1 : 2;
         visible = [...visible].sort((a, b) =>
           ageNum(a.age_group) - ageNum(b.age_group) || genderOrder(a.gender) - genderOrder(b.gender) || (a.name || '').localeCompare(b.name || ''));
         setAssignedActivities(visible);
         await refreshResultCounts(visible);
-      } catch (e) { console.error(e); showToast('Failed to load activities', 'error'); } finally { setIsLoading(false); }
+      } catch (e) { console.error(e); if (!cancelled) showToast('Failed to load activities', 'error'); } finally { if (!cancelled) setIsLoading(false); }
     };
     fetchActivities();
+    return () => { cancelled = true; };
   }, [selectedEventId, mode, refreshResultCounts, allEvents]);
 
   // Refresh result counts when returning from scoring view
@@ -4054,6 +4064,8 @@ const StaffDashboardMenu = ({ user, showToast, houseColors, schoolRecords, onSel
 
           {!selectedEventId ? (
             <Card className="text-center py-12"><Trophy size={48} className="mx-auto text-slate-300 mb-4"/><p className="text-slate-500">No events found.</p></Card>
+          ) : isLoading && assignedActivities.length === 0 ? (
+            <Card className="text-center py-12"><Loader2 className="animate-spin mx-auto text-slate-400" size={28}/></Card>
           ) : assignedActivities.length === 0 ? (
             <Card className="text-center py-12 text-slate-500">No activities configured for this event.</Card>
           ) : (
@@ -4902,7 +4914,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
     return (
       <select value={rank ?? ''} onChange={e => handleRankChange(student.id, e.target.value)} disabled={isLocked}
         title="Finishing position — changing it adjusts the time to match"
-        className={`${size === 'sm' ? 'w-14 py-3 text-sm' : 'w-16 py-3 text-base'} px-1 border rounded-xl text-center font-bold outline-none focus:ring-2 focus:ring-sky-400 ${adjustedIds.has(student.id) ? 'border-amber-300 bg-amber-50 text-amber-700 dark:bg-amber-900/20 dark:text-amber-300 dark:border-amber-700' : 'border-slate-200 bg-slate-50 dark:bg-slate-700 dark:text-white dark:border-slate-600'}`}>
+        className={`${size === 'sm' ? 'w-14 py-3 text-sm' : 'w-16 py-2 text-base'} px-1 border rounded-xl text-center font-bold outline-none focus:ring-2 focus:ring-sky-400 ${adjustedIds.has(student.id) ? 'border-amber-300 bg-amber-50 text-amber-700 dark:bg-amber-900/20 dark:text-amber-300 dark:border-amber-700' : 'border-slate-200 bg-slate-50 dark:bg-slate-700 dark:text-white dark:border-slate-600'}`}>
         <option value="">Pos</option>
         {Array.from({ length: groupSize }, (_, i) => <option key={i + 1} value={i + 1}>{i + 1}</option>)}
       </select>
@@ -5487,8 +5499,8 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
               const canPass = !!hjActive && !isLocked && !c && !st.out;
               const canUndo = !!hjActive && !isLocked && !!c;
               return (
-                <div key={student.id} className={`rounded-xl border p-3 ${st.out ? 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40 opacity-70' : canAttempt ? 'border-sky-200 dark:border-sky-800 bg-white/80 dark:bg-slate-800/60' : 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/60 dark:bg-emerald-900/10'}`}>
-                  <div className="flex items-center gap-3">
+                <div key={student.id} className={`rounded-xl border px-3 py-2 md:flex md:items-center md:gap-4 ${st.out ? 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40 opacity-70' : canAttempt ? 'border-sky-200 dark:border-sky-800 bg-white/80 dark:bg-slate-800/60' : 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/60 dark:bg-emerald-900/10'}`}>
+                  <div className="flex items-center gap-3 md:flex-1 min-w-0">
                     <div className="flex-1 min-w-0">
                       <p className="text-sm font-semibold text-slate-800 dark:text-slate-100 truncate">
                         {rankMap[student.id] && <span className="mr-1.5 text-sky-600 dark:text-sky-400">#{rankMap[student.id]}</span>}
@@ -5505,19 +5517,19 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                     {kickButton(student.id)}
                   </div>
                   {hjActive && !st.out && (canAttempt || canPass || canUndo) && (
-                    <div className="flex gap-2 mt-2">
+                    <div className="flex gap-2 mt-2 md:mt-0 md:w-96 flex-shrink-0">
                       <button onClick={() => hjTap(student.id, 'o')} disabled={!canAttempt}
-                        className="flex-1 py-2.5 rounded-lg bg-emerald-500 hover:bg-emerald-600 disabled:opacity-30 text-white text-sm font-bold touch-manipulation">✓ Clear</button>
+                        className="flex-1 py-2.5 md:py-2 rounded-lg bg-emerald-500 hover:bg-emerald-600 disabled:opacity-30 text-white text-sm font-bold touch-manipulation">✓ Clear</button>
                       <button onClick={() => hjTap(student.id, 'x')} disabled={!canAttempt}
-                        className="flex-1 py-2.5 rounded-lg bg-red-500 hover:bg-red-600 disabled:opacity-30 text-white text-sm font-bold touch-manipulation">✗ Fail</button>
+                        className="flex-1 py-2.5 md:py-2 rounded-lg bg-red-500 hover:bg-red-600 disabled:opacity-30 text-white text-sm font-bold touch-manipulation">✗ Fail</button>
                       <button onClick={() => hjTap(student.id, '-')} disabled={!canPass}
-                        className="px-3 py-2.5 rounded-lg border border-slate-300 dark:border-slate-600 disabled:opacity-30 text-slate-600 dark:text-slate-300 text-sm font-semibold touch-manipulation">Pass</button>
+                        className="px-3 py-2.5 md:py-2 rounded-lg border border-slate-300 dark:border-slate-600 disabled:opacity-30 text-slate-600 dark:text-slate-300 text-sm font-semibold touch-manipulation">Pass</button>
                       <button onClick={() => hjTap(student.id, 'undo')} disabled={!canUndo} title="Undo last entry at this height"
-                        className="px-3 py-2.5 rounded-lg border border-slate-300 dark:border-slate-600 disabled:opacity-30 text-slate-600 dark:text-slate-300 text-sm font-semibold touch-manipulation">↶</button>
+                        className="px-3 py-2.5 md:py-2 rounded-lg border border-slate-300 dark:border-slate-600 disabled:opacity-30 text-slate-600 dark:text-slate-300 text-sm font-semibold touch-manipulation">↶</button>
                     </div>
                   )}
                   {hjActive && st.out && canUndo && (
-                    <button onClick={() => hjTap(student.id, 'undo')} className="mt-2 text-xs font-semibold text-slate-500 underline">Undo last entry at {hjActive}m</button>
+                    <button onClick={() => hjTap(student.id, 'undo')} className="mt-2 md:mt-0 text-xs font-semibold text-slate-500 underline flex-shrink-0">Undo last entry at {hjActive}m</button>
                   )}
                 </div>
               );
@@ -6058,12 +6070,12 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
               <table className="w-full text-sm text-left">
                 <thead className="bg-slate-100 dark:bg-slate-700/60 text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-600 sticky top-0 z-10">
                   <tr>
-                    {heatSize !== 'All' && <th className="px-4 py-3 font-semibold w-16 text-center sticky left-0 bg-slate-100 dark:bg-slate-700/60 z-20">Heat</th>}
+                    {heatSize !== 'All' && <th className="px-3 py-1.5 font-semibold w-16 text-center sticky left-0 bg-slate-100 dark:bg-slate-700/60 z-20">Heat</th>}
                     <SortableHeader label="Student Name" sortKey="last_name" sortConfig={sortConfig} onSort={requestSort} className="sticky left-0 bg-slate-100 dark:bg-slate-700/60 z-20"/>
                     <SortableHeader label="Class" sortKey="class" sortConfig={sortConfig} onSort={requestSort}/>
                     {isTrial && <SortableHeader label="Age Group" sortKey="age_group" sortConfig={sortConfig} onSort={requestSort}/>}
                     <SortableHeader label="House" sortKey="house" sortConfig={sortConfig} onSort={requestSort}/>
-                    {!isTrial && <th className="px-4 py-3 font-semibold text-center text-slate-400 text-xs">Trial Score</th>}
+                    {!isTrial && <th className="px-3 py-1.5 font-semibold text-center text-slate-400 text-xs">Trial Score</th>}
                     {isTrial && tScoringMode === 'best_of_n' ? (
                       <>
                         {Array.from({length: tNumAttempts}, (_, i) => (
@@ -6080,9 +6092,9 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                         <th className="px-3 py-3 font-semibold text-center w-28 text-amber-600 dark:text-amber-400">Jump-off</th>
                       </>
                     ) : (
-                      <th className="px-4 py-3 font-semibold w-48 text-right">{isTimedRace ? `Position · Time (${unitLabel})` : `Result (${unitLabel})`}</th>
+                      <th className="px-3 py-1.5 font-semibold w-48 text-right">{isTimedRace ? `Position · Time (${unitLabel})` : `Result (${unitLabel})`}</th>
                     )}
-                    {!isTrial && <th className="px-4 py-3 w-12"></th>}
+                    {!isTrial && <th className="px-3 py-1.5 w-12"></th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-700">
@@ -6105,7 +6117,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                               {showSep && <tr className="bg-slate-100/80 dark:bg-slate-700/40"><td colSpan={10} className="px-4 py-1.5 font-bold text-slate-700 dark:text-slate-300 text-xs uppercase tracking-wider border-y border-slate-200 dark:border-slate-600">{sortConfig.key.replace('_',' ')}: {sepLabel || 'Unassigned'}</td></tr>}
                               <tr className="hover:bg-slate-50 dark:hover:bg-slate-700/30 transition-colors group/row">
                                 {heatSize !== 'All' && (
-                                  <td className="px-4 py-2 align-middle border-r border-slate-100 dark:border-slate-700">
+                                  <td className="px-3 py-1 align-middle border-r border-slate-100 dark:border-slate-700">
                                     <div className="flex flex-col items-center justify-center">
                                       <button onClick={() => moveStudentHeat(student.id, -1)} className="text-slate-300 hover:text-blue-600 p-0.5"><ChevronUp size={16}/></button>
                                       <span className="font-bold text-slate-500 text-xs">{manualHeats[student.id] || 1}</span>
@@ -6113,11 +6125,11 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                                     </div>
                                   </td>
                                 )}
-                                <td className="px-4 py-3 font-medium text-slate-900 dark:text-white sticky left-0 bg-white dark:bg-slate-800 z-10 shadow-[2px_0_4px_-2px_rgba(0,0,0,0.1)]">{student.last_name}, {student.first_name}</td>
-                                <td className="px-4 py-3 text-slate-700 dark:text-slate-300 font-medium">{student.class}</td>
-                                {isTrial && <td className="px-4 py-3 text-slate-600 dark:text-slate-400 text-sm">{student.age_group}</td>}
-                                <td className="px-4 py-3 text-slate-500 dark:text-slate-400"><span className={`inline-block w-2 h-2 rounded-full mr-2 ${getHouseColor(student.house, houseColors)}`}></span>{student.house || 'Unassigned'}</td>
-                                {!isTrial && <td className="px-4 py-3 text-center text-slate-400 font-mono text-xs">{student.best_trial_score ?? '--'}</td>}
+                                <td className="px-3 py-1.5 font-medium text-slate-900 dark:text-white sticky left-0 bg-white dark:bg-slate-800 z-10 shadow-[2px_0_4px_-2px_rgba(0,0,0,0.1)]">{student.last_name}, {student.first_name}</td>
+                                <td className="px-3 py-1.5 text-slate-700 dark:text-slate-300 font-medium">{student.class}</td>
+                                {isTrial && <td className="px-3 py-1.5 text-slate-600 dark:text-slate-400 text-sm">{student.age_group}</td>}
+                                <td className="px-3 py-1.5 text-slate-500 dark:text-slate-400"><span className={`inline-block w-2 h-2 rounded-full mr-2 ${getHouseColor(student.house, houseColors)}`}></span>{student.house || 'Unassigned'}</td>
+                                {!isTrial && <td className="px-3 py-1.5 text-center text-slate-400 font-mono text-xs">{student.best_trial_score ?? '--'}</td>}
                                 {isTrial && tScoringMode === 'best_of_n' ? (() => {
                                     const atts = trialAttempts[student.id] || {};
                                     const vals = Array.from({length: tNumAttempts}, (_, i) => parseFloat(atts[i+1])).filter(v => !isNaN(v) && v >= 0);
@@ -6207,7 +6219,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                                       </>
                                     );
                                   })() : null}
-                                {(!isTrial || tScoringMode === 'standard') && <td className="px-4 py-3 text-right">
+                                {(!isTrial || tScoringMode === 'standard') && <td className="px-3 py-1.5 text-right">
                                   {isPlacingMode || positionOverrides[student.id] !== undefined ? (
                                     <div className="flex flex-col items-end gap-1">
                                       <div className="flex gap-1.5 flex-wrap justify-end">
@@ -6244,7 +6256,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                                         value={scores[student.id] || ''} placeholder="0.00"
                                         onChange={(e) => handleScoreChange(student.id, e.target.value)}
                                         onKeyDown={(e) => handleKeyDown(e, nextId)}
-                                        className={`w-28 px-3 py-3 border rounded-xl focus:ring-2 focus:ring-sky-400 outline-none text-right font-mono text-base dark:text-white focus:bg-white dark:focus:bg-slate-600 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none ${adjustedIds.has(student.id) ? 'border-amber-300 bg-amber-50 dark:bg-amber-900/20 dark:border-amber-700' : 'border-slate-200 dark:border-slate-600 bg-slate-50 dark:bg-slate-700'}`}
+                                        className={`w-28 px-3 py-2 border rounded-xl focus:ring-2 focus:ring-sky-400 outline-none text-right font-mono text-base dark:text-white focus:bg-white dark:focus:bg-slate-600 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none ${adjustedIds.has(student.id) ? 'border-amber-300 bg-amber-50 dark:bg-amber-900/20 dark:border-amber-700' : 'border-slate-200 dark:border-slate-600 bg-slate-50 dark:bg-slate-700'}`}
                                       />
                                       <span className="text-xs text-slate-400 font-medium w-8 text-left">{adjustedIds.has(student.id) ? <span className="text-amber-600 font-bold">adj</span> : unitLabel}</span>
                                       {isHybridTrack && (
@@ -6257,7 +6269,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                                   )}
                                 </td>}
                                 {!isTrial && (
-                                  <td className="px-4 py-3">
+                                  <td className="px-3 py-1.5">
                                     <button onClick={() => setModalConfig({ isOpen: true, type: 'kick', payload: student.id })} title="Mark DNS/DNF/DQ" className="text-slate-300 hover:text-red-500 transition-colors opacity-0 group-hover/row:opacity-100">
                                       <UserMinus size={18}/>
                                     </button>
@@ -7686,6 +7698,12 @@ export default function App() {
   const [sessionChecked, setSessionChecked] = useState(false);
   const [darkMode, setDarkMode]           = useState(() => localStorage.getItem('sdp-dark') === 'true');
   const [showChangePw, setShowChangePw]   = useState(false);
+  // Staff laptops are small: the staff sidebar can collapse to icons (remembered per device)
+  const [staffNavCollapsed, setStaffNavCollapsed] = useState(() => { try { return localStorage.getItem('sdp-staff-nav') === 'collapsed'; } catch { return false; } });
+  const toggleStaffNav = () => setStaffNavCollapsed(c => {
+    try { localStorage.setItem('sdp-staff-nav', c ? 'open' : 'collapsed'); } catch { /* storage unavailable */ }
+    return !c;
+  });
   const [openFlagCount, setOpenFlagCount] = useState(0);
 
   useEffect(() => {
@@ -7945,11 +7963,23 @@ export default function App() {
       {/* ---- STAFF DASHBOARD ---- */}
       {currentRoute === 'staff-dashboard' && user && (
         <div className="min-h-screen bg-gradient-to-br from-sky-100 via-blue-50 to-indigo-100 dark:from-slate-950 dark:via-slate-900 dark:to-slate-950 flex">
+          {staffNavCollapsed ? (
+            <aside className="w-14 bg-white/70 dark:bg-slate-900/80 backdrop-blur-xl flex-col items-center hidden md:flex hide-on-print flex-shrink-0 border-r border-slate-200/60 dark:border-slate-700/60 shadow-sm py-3 gap-1">
+              <button onClick={toggleStaffNav} title="Expand menu" className="p-2 rounded-xl text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-700 dark:text-slate-400"><ChevronRight size={18}/></button>
+              <img src="/favicon.svg" width="28" height="28" alt="SportsDay Pro" className="my-2"/>
+              <div title="Dashboard" className="p-2 rounded-xl bg-gradient-to-r from-sky-500 to-sky-400 text-white shadow-md"><Activity size={18}/></div>
+              <div className="flex-1"/>
+              <button onClick={() => setDarkMode(d => !d)} title={darkMode ? 'Light Mode' : 'Dark Mode'} className="p-2 rounded-xl text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-700">{darkMode ? <Sun size={16}/> : <Moon size={16}/>}</button>
+              <button onClick={() => setShowChangePw(true)} title="Change Password" className="p-2 rounded-xl text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-700"><Key size={16}/></button>
+              <button onClick={handleLogout} title="Sign Out" className="p-2 rounded-xl text-slate-500 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20"><LogOut size={16}/></button>
+            </aside>
+          ) : (
           <aside className="w-56 bg-white/70 dark:bg-slate-900/80 backdrop-blur-xl flex-col hidden md:flex hide-on-print flex-shrink-0 border-r border-slate-200/60 dark:border-slate-700/60 shadow-sm">
             <div className="p-5 border-b border-slate-200/60 dark:border-slate-700/60">
               <div className="flex items-center gap-2.5">
                 <img src="/favicon.svg" width="32" height="32" alt="SportsDay Pro"/>
                 <span className="font-bold text-slate-800 dark:text-white text-base tracking-tight">SportsDay Pro</span>
+                <button onClick={toggleStaffNav} title="Collapse menu" className="ml-auto p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 dark:hover:text-slate-200"><ChevronLeft size={18}/></button>
               </div>
               <div className="mt-1.5 text-xs uppercase tracking-widest text-slate-400 dark:text-slate-500 font-semibold">{user.role} Portal</div>
             </div>
@@ -7973,6 +8003,7 @@ export default function App() {
               <button onClick={handleLogout} className="w-full flex items-center gap-3 px-3 py-2.5 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-xl transition-colors text-slate-500 hover:text-red-500 text-sm font-medium"><LogOut size={16}/> Sign Out</button>
             </div>
           </aside>
+          )}
           {showChangePw && (
             <ChangePasswordModal onClose={() => setShowChangePw(false)} showToast={showToast}/>
           )}
@@ -7984,7 +8015,7 @@ export default function App() {
                 <button onClick={handleLogout} className="p-2 text-slate-500 hover:text-red-500"><LogOut size={20}/></button>
               </div>
             </div>
-            <div className="p-4 md:p-8 max-w-6xl mx-auto relative print-container">
+            <div className="p-3 md:px-6 md:py-5 max-w-screen-2xl mx-auto relative print-container">
               <ErrorBoundary context="staff dashboard"><StaffDashboard user={user} showToast={showToast}/></ErrorBoundary>
             </div>
           </main>
