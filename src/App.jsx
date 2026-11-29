@@ -94,6 +94,24 @@ const computeSelections = (eventActivities, students, results, targets = eventAc
   return out;
 };
 
+// High jump marks per height, e.g. { '1.00': 'o', '1.05': 'xo', '1.10': 'xxx' } ('-' = passed).
+// Count-back: best cleared height, then fewest failures at that height, then fewest failures overall.
+// Three failures in a row (across heights) eliminates the athlete.
+const hjStats = (marks) => {
+  const heights = Object.keys(marks || {}).sort((a, b) => parseFloat(a) - parseFloat(b));
+  let best = null, failsAtBest = 0, totalFails = 0, seq = '';
+  heights.forEach(h => {
+    const m = marks[h] || '';
+    if (m === '-') return;
+    const fails = (m.match(/x/g) || []).length;
+    totalFails += fails;
+    seq += m;
+    if (m.endsWith('o')) { best = parseFloat(h); failsAtBest = fails; }
+  });
+  return { best, failsAtBest, totalFails, out: seq.endsWith('xxx') };
+};
+const hjCompare = (a, b) => ((b.best ?? -1) - (a.best ?? -1)) || (a.failsAtBest - b.failsAtBest) || (a.totalFails - b.totalFails);
+
 // Loads everything computeSelections needs for a school — trial results are linked to events via their sessions
 const loadSelectionData = async (schoolId, studentColumns = 'id, first_name, last_name, class, age_group, gender, house') => {
   const [{ data: evData }, { data: trialData }] = await Promise.all([
@@ -318,7 +336,10 @@ const calculateStandings = (results, activities, houseColors) => {
     // Times (track, middle distance, relays) and placings rank lowest-first; distances highest-first
     const lowerIsBetter = ['track', 'long_distance', 'relay', 'placing'].includes(act.activity_type) || act.higher_is_better === false;
     const val = r => parseFloat(r.result_value);
-    actResults.sort((a, b) => lowerIsBetter ? val(a) - val(b) : val(b) - val(a));
+    // High jump results carry their attempts, so equal heights are split by count-back
+    const hj = new Map(actResults.filter(r => r.attempts_json?.heights).map(r => [r, hjStats(r.attempts_json.heights)]));
+    actResults.sort((a, b) => (lowerIsBetter ? val(a) - val(b) : val(b) - val(a))
+      || (hj.has(a) && hj.has(b) ? hjCompare(hj.get(a), hj.get(b)) : 0));
 
     // Sprints: only the championship heat (heat 1, or results saved without a heat) is placed 7-5-4-3-2-1;
     // every runner in a later heat gets 1 point regardless of time
@@ -4451,6 +4472,15 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
   const [sortConfig, setSortConfig]         = useState({ key: 'last_name', direction: 'asc', secondaryKey: null });
   const [modalConfig, setModalConfig]       = useState({ isOpen: false, type: null, payload: null });
   const [eventAbsentees, setEventAbsentees] = useState([]);
+  // Times that were generated from a position change rather than typed (never set records)
+  const [adjustedIds, setAdjustedIds]       = useState(new Set());
+  // High jump on sports day: { studentId: { '1.00': 'xo', ... } } and the bar heights in use
+  const isHighJumpEvent = !isTrial && /high\s*jump/i.test(activity.name || '');
+  const [hjMarks, setHjMarks]               = useState({});
+  const [hjHeights, setHjHeights]           = useState([]);
+  const [hjActive, setHjActive]             = useState(null);
+  const [hjStartInput, setHjStartInput]     = useState('');
+  const [hjUnsaved, setHjUnsaved]           = useState(new Set());
   // Sprints on sports day open in the heats printed on the Athletes List
   const [heatSize, setHeatSize]             = useState(!isTrial && activity.type === 'track' ? 'planned' : 'All');
   const [manualHeats, setManualHeats]       = useState({});
@@ -4666,6 +4696,21 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
         setStudentRoster(finalRoster);
 
         const { data: existing } = await supabase.from('event_results').select('*').eq('event_activity_id', activity.id);
+        setAdjustedIds(new Set((existing || []).filter(r => r.is_adjusted).map(r => r.student_id)));
+        if (isHighJumpEvent && !isRefresh) {
+          const marks = {};
+          const heights = new Set();
+          (existing || []).forEach(r => {
+            const h = r.attempts_json?.heights;
+            if (!h) return;
+            marks[r.student_id] = h;
+            Object.keys(h).forEach(k => heights.add(k));
+          });
+          const sorted = [...heights].sort((a, b) => parseFloat(a) - parseFloat(b));
+          setHjMarks(marks);
+          setHjHeights(sorted);
+          setHjActive(sorted[sorted.length - 1] || null);
+        }
         if (existing && existing.length > 0) {
           const loaded = {};
           existing.forEach(r => { loaded[r.student_id] = r.result_value; });
@@ -4802,7 +4847,130 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
   const heatKeys = Object.keys(groupedRoster).sort((a, b) => parseInt(a) - parseInt(b));
   const orderedStudents = heatKeys.flatMap(h => groupedRoster[h]);
 
-  const handleScoreChange = (id, val) => { setScores(prev => ({ ...prev, [id]: val })); setIsDirty(true); };
+  const handleScoreChange = (id, val) => {
+    setScores(prev => ({ ...prev, [id]: val }));
+    setIsDirty(true);
+    // A typed time is a real time again
+    setAdjustedIds(prev => { if (!prev.has(id)) return prev; const n = new Set(prev); n.delete(id); return n; });
+  };
+
+  // --- TIME + POSITION (sprints and middle distance on sports day) ---
+  // Middle distance is written minutes.seconds (4.46 = 4 min 46 s), so maths is done in seconds.
+  const isTimedRace = !isTrial && activity.scoringType !== 'placing' && (activity.type === 'track' || activity.type === 'long_distance');
+  const isMinSec = activity.type === 'long_distance';
+  const toSec = v => {
+    const n = parseFloat(v);
+    if (!isFinite(n) || n <= 0 || n >= HYBRID_POSITION_OFFSET) return null;
+    if (!isMinSec) return n;
+    const m = Math.floor(n);
+    return m * 60 + (n - m) * 100;
+  };
+  const fromSec = s => {
+    if (!isMinSec) return Math.round(s * 1000) / 1000;
+    const m = Math.floor(s / 60);
+    return Math.round((m + (s - m * 60) / 100) * 10000) / 10000;
+  };
+  // Positions are within one race: the runner's heat when heats are on, otherwise everyone
+  const raceGroupOf = sid => heatSize !== 'All' ? (groupedRoster[manualHeats[sid] || 1] || []) : sortedRoster;
+  const rankOf = sid => {
+    const mine = toSec(scores[sid]);
+    if (mine == null) return null;
+    return 1 + raceGroupOf(sid).filter(s => s.id !== sid && (toSec(scores[s.id]) ?? Infinity) < mine).length;
+  };
+  // Moving a runner to position r gives them a time that produces r: halfway between the runners
+  // either side, 1 second ahead of the leader for 1st, or 1 second behind the last for last place.
+  const handleRankChange = (sid, rankStr) => {
+    const r = parseInt(rankStr, 10);
+    if (!r || r < 1) return;
+    const others = raceGroupOf(sid).filter(s => s.id !== sid).map(s => toSec(scores[s.id])).filter(v => v != null).sort((a, b) => a - b);
+    if (others.length === 0) { showToast('Enter at least one other time in this race first, then set positions.', 'error'); return; }
+    let target;
+    if (r === 1) target = others[0] - 1;
+    else if (r > others.length) target = others[others.length - 1] + 1;
+    else target = (others[r - 2] + others[r - 1]) / 2;
+    if (target <= 0) target = others[0] / 2;
+    setScores(prev => ({ ...prev, [sid]: String(fromSec(target)) }));
+    setAdjustedIds(prev => new Set(prev).add(sid));
+    setIsDirty(true);
+  };
+  const renderRankSelect = (student, size = 'md') => {
+    const rank = rankOf(student.id);
+    const groupSize = raceGroupOf(student.id).length;
+    return (
+      <select value={rank ?? ''} onChange={e => handleRankChange(student.id, e.target.value)} disabled={isLocked}
+        title="Finishing position — changing it adjusts the time to match"
+        className={`${size === 'sm' ? 'w-14 py-3 text-sm' : 'w-16 py-3 text-base'} px-1 border rounded-xl text-center font-bold outline-none focus:ring-2 focus:ring-sky-400 ${adjustedIds.has(student.id) ? 'border-amber-300 bg-amber-50 text-amber-700 dark:bg-amber-900/20 dark:text-amber-300 dark:border-amber-700' : 'border-slate-200 bg-slate-50 dark:bg-slate-700 dark:text-white dark:border-slate-600'}`}>
+        <option value="">Pos</option>
+        {Array.from({ length: groupSize }, (_, i) => <option key={i + 1} value={i + 1}>{i + 1}</option>)}
+      </select>
+    );
+  };
+
+  // Awards the school record (+2 bonus) when a result beats it. Adjusted times never get here.
+  const claimRecordIfBroken = async (sid, value, lowerIsBetter) => {
+    if (!(value > 0)) return;
+    const oldRec = currentRecord ? parseFloat(currentRecord.record_value) : null;
+    if (oldRec !== null && !(lowerIsBetter ? value < oldRec : value > oldRec)) return;
+    const breaker = studentRoster.find(s => s.id === sid);
+    if (!breaker) return;
+    await supabase.from('event_results').update({ is_new_record: true }).eq('event_activity_id', activity.id).eq('student_id', sid);
+    const payload = { school_id: user.school_id, activity_name: activity.name.trim(), age_group: (activity.ageGroup||'').replace(/[\s/\\-]/g,''), gender: activity.gender, record_value: value, record_holder: `${breaker.first_name} ${breaker.last_name} (${breaker.house})` };
+    const { error } = await supabase.from('event_records').upsert(payload, { onConflict: 'school_id, activity_name, age_group, gender' });
+    if (error) throw error;
+    setCurrentRecord(payload);
+    if (refreshRecords) refreshRecords();
+    showToast(`🏆 NEW RECORD! ${breaker.first_name} set a new record of ${value}!`);
+  };
+
+  // --- HIGH JUMP (sports day) ---
+  // Each tap saves that athlete straight away, like the field attempts mode.
+  const hjPersist = async (sid, marks) => {
+    const st = hjStats(marks);
+    try {
+      if (!Object.values(marks).some(m => m)) {
+        const { error } = await supabase.from('event_results').delete().eq('event_activity_id', activity.id).eq('student_id', sid);
+        if (error) throw error;
+      } else {
+        const { error } = await supabase.from('event_results').upsert(
+          { event_activity_id: activity.id, student_id: sid, result_value: st.best ?? 0, attempts_json: { heights: marks }, recorded_by: user.id },
+          { onConflict: 'event_activity_id,student_id' });
+        if (error) throw error;
+        if (st.best) await claimRecordIfBroken(sid, st.best, false);
+      }
+      setHjUnsaved(prev => { if (!prev.has(sid)) return prev; const n = new Set(prev); n.delete(sid); return n; });
+      setLastSavedTime(new Date());
+    } catch (e) {
+      console.error('High jump save failed:', e);
+      setHjUnsaved(prev => new Set(prev).add(sid));
+      showToast(`Not saved: ${e?.message || 'connection problem'} — tap Retry`, 'error');
+    }
+  };
+  // action: 'o' clear, 'x' fail, '-' pass, 'undo' remove the last entry at this height
+  const hjTap = (sid, action) => {
+    if (!hjActive || isLocked) return;
+    const marks = { ...(hjMarks[sid] || {}) };
+    const cur = marks[hjActive] || '';
+    if (action === 'undo') {
+      const next = cur === '-' ? '' : cur.slice(0, -1);
+      if (next) marks[hjActive] = next; else delete marks[hjActive];
+    } else if (action === '-') {
+      if (cur) return;
+      marks[hjActive] = '-';
+    } else {
+      if (cur === '-' || cur.endsWith('o') || cur.length >= 3 || hjStats(hjMarks[sid] || {}).out) return;
+      marks[hjActive] = cur + action;
+    }
+    setHjMarks(prev => ({ ...prev, [sid]: marks }));
+    hjPersist(sid, marks);
+  };
+  const hjAddHeight = (raw) => {
+    const v = parseFloat(raw);
+    if (!isFinite(v) || v <= 0 || v > 3) { showToast('Enter a bar height in metres, e.g. 0.90', 'error'); return; }
+    const key = v.toFixed(2);
+    setHjHeights(prev => prev.includes(key) ? prev : [...prev, key].sort((a, b) => parseFloat(a) - parseFloat(b)));
+    setHjActive(key);
+    setHjStartInput('');
+  };
 
   // Auto-backup scores to localStorage so a browser crash / network drop doesn't lose unsaved work
   useEffect(() => {
@@ -4925,24 +5093,28 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
         const isTrack = activity.type === 'track';
         const lowerIsBetter = isTrack || activity.type === 'long_distance' || activity.higherIsBetter === false;
         // Sprint results remember their heat so house points can score the championship heat separately
-        const heatFields = sid => isTrack ? { heat: heatSize !== 'All' ? (manualHeats[sid] || 1) : null } : {};
+        const heatFields = sid => ({
+          ...(isTrack ? { heat: heatSize !== 'All' ? (manualHeats[sid] || 1) : null } : {}),
+          ...(isTimedRace ? { is_adjusted: adjustedIds.has(sid) } : {}),
+        });
         let recordBrokenBy = null, newRecordValue = null;
 
         const rows = withScores.map(sid => {
           const score = parseFloat(scores[sid]);
           const oldRec = currentRecord ? parseFloat(currentRecord.record_value) : null;
           const beats = (a, b) => lowerIsBetter ? a < b : a > b;
-          const breaksRecord = oldRec === null
+          // Times generated from a position change are not real, so they can't set a record
+          const breaksRecord = !adjustedIds.has(sid) && (oldRec === null
             ? (newRecordValue === null || beats(score, newRecordValue))
-            : (beats(score, oldRec) && (newRecordValue === null || beats(score, newRecordValue)));
+            : (beats(score, oldRec) && (newRecordValue === null || beats(score, newRecordValue))));
 
           if (breaksRecord) { newRecordValue = score; recordBrokenBy = sid; }
-          return { event_activity_id: activity.id, student_id: sid, result_value: score, recorded_by: user.id, is_new_record: false, ...heatFields(sid) };
+          return { event_activity_id: activity.id, student_id: sid, result_value: score, recorded_by: user.id, ...heatFields(sid) };
         });
 
         // Append position-only entries (encoded as 9000 + placing so they rank below all timed runners)
         positionRows.forEach(({ id, value }) => {
-          rows.push({ event_activity_id: activity.id, student_id: id, result_value: value, recorded_by: user.id, is_new_record: false, ...heatFields(id) });
+          rows.push({ event_activity_id: activity.id, student_id: id, result_value: value, recorded_by: user.id, ...heatFields(id) });
         });
 
         // FIX: Set the record flag exactly once (removed the duplicate block that was below the upsert)
@@ -5057,8 +5229,11 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
           return higherIsBetter ? Math.max(...values) : Math.min(...values);
         })();
         if (updatedBest !== null) {
-          await supabase.from('event_results').upsert({ event_activity_id: activity.id, student_id: activeStudentId, result_value: updatedBest, recorded_by: user.id, is_new_record: false }, { onConflict: 'event_activity_id,student_id' });
+          // is_new_record is left out so a record already earned isn't wiped by a later attempt
+          const { error: resErr } = await supabase.from('event_results').upsert({ event_activity_id: activity.id, student_id: activeStudentId, result_value: updatedBest, recorded_by: user.id }, { onConflict: 'event_activity_id,student_id' });
+          if (resErr) throw resErr;
           setScores(prev => ({ ...prev, [activeStudentId]: updatedBest }));
+          await claimRecordIfBroken(activeStudentId, updatedBest, (activity.higherIsBetter ?? true) === false);
         }
       }
     } catch (e) { showToast('Failed to save attempt', 'error'); }
@@ -5116,6 +5291,218 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
   const HYBRID_POSITION_OFFSET = 9000; // values >= this are position-only entries, not times
   const attUnit = activity.unit || (isTrack ? 'seconds' : 'm');
 
+  // Shared by every sports day entry layout
+  const kickModal = modalConfig.isOpen && modalConfig.type === 'kick' && (
+    <div className="fixed inset-0 bg-slate-900/70 backdrop-blur-sm flex items-center justify-center z-50 p-4">
+      <div className="bg-white dark:bg-slate-800 rounded-2xl shadow-2xl max-w-xs w-full border border-slate-200 dark:border-slate-700 p-6">
+        <h3 className="text-lg font-bold text-slate-900 dark:text-white mb-1">Mark Student Out</h3>
+        <p className="text-sm text-slate-500 dark:text-slate-400 mb-5">Choose a reason for removing this student from the roster.</p>
+        <div className="grid grid-cols-3 gap-3 mb-5">
+          {[['DNS','Did Not Start','slate'],['DNF','Did Not Finish','amber'],['DQ','Disqualified','purple']].map(([code, label, color]) => (
+            <button key={code} onClick={() => executeKick(code)}
+              className={`flex flex-col items-center gap-1.5 p-3 rounded-xl border-2 font-bold transition-colors
+                ${color === 'slate' ? 'border-slate-300 hover:border-slate-500 hover:bg-slate-50 dark:border-slate-600 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200' :
+                  color === 'amber' ? 'border-amber-300 hover:border-amber-500 hover:bg-amber-50 dark:border-amber-700 dark:hover:bg-amber-900/20 text-amber-700 dark:text-amber-300' :
+                  'border-purple-300 hover:border-purple-500 hover:bg-purple-50 dark:border-purple-700 dark:hover:bg-purple-900/20 text-purple-700 dark:text-purple-300'}`}>
+              <span className="text-lg font-black">{code}</span>
+              <span className="text-[10px] font-semibold text-center leading-tight opacity-70">{label}</span>
+            </button>
+          ))}
+        </div>
+        <button onClick={() => setModalConfig({ isOpen: false, type: null, payload: null })}
+          className="w-full py-2 text-sm text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 font-medium">Cancel</button>
+      </div>
+    </div>
+  );
+  const excludedBar = !isTrial && eventAbsentees.length > 0 && (
+    <div className="bg-red-50 dark:bg-red-900/20 border-t border-red-100 dark:border-red-900/40 p-3 text-xs flex flex-wrap gap-2 items-center rounded-b-xl">
+      <span className="font-bold text-red-800 dark:text-red-300">Excluded:</span>
+      {eventAbsentees.map(({ id, status }) => {
+        const s = kickedNamesCache[id] || { first_name: 'Unknown', last_name: 'Student' };
+        const statusColor = status === 'DQ' ? 'text-purple-600 border-purple-200 bg-white' : status === 'DNF' ? 'text-amber-600 border-amber-200 bg-white' : 'text-red-600 border-red-200 bg-white';
+        return (
+          <button key={id} onClick={() => executeUndoKick(id)} className={`flex items-center gap-1 border px-2 py-1 rounded hover:opacity-80 transition-colors ${statusColor}`} title="Tap to restore">
+            <UserPlus size={12}/> {s.first_name} {s.last_name.charAt(0) ? s.last_name.charAt(0)+'.' : ''} <span className="font-bold ml-0.5">· {status}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+  const kickButton = sid => !isTrial && !isLocked && (
+    <button onClick={() => setModalConfig({ isOpen: true, type: 'kick', payload: sid })} title="Mark DNS/DNF/DQ"
+      className="p-1.5 text-slate-300 hover:text-red-500 transition-colors touch-manipulation flex-shrink-0">
+      <UserMinus size={16}/>
+    </button>
+  );
+
+  // --- HIGH JUMP UI (sports day) ---
+  if (isHighJumpEvent) {
+    const stats = Object.fromEntries(studentRoster.map(s => [s.id, hjStats(hjMarks[s.id] || {})]));
+    const competing = studentRoster.filter(s => Object.values(hjMarks[s.id] || {}).some(m => m && m !== '-'));
+    const ranked = [...competing].sort((a, b) => hjCompare(stats[a.id], stats[b.id]) || byName(a, b));
+    const rankMap = {};
+    ranked.forEach((s, i) => {
+      const prev = ranked[i - 1];
+      rankMap[s.id] = prev && hjCompare(stats[prev.id], stats[s.id]) === 0 ? rankMap[prev.id] : i + 1;
+    });
+    const nextHeight = hjHeights.length ? (parseFloat(hjHeights[hjHeights.length - 1]) + 0.05).toFixed(2) : null;
+    const cur = sid => (hjMarks[sid] || {})[hjActive] || '';
+    const stillToJump = sid => { const c = cur(sid); return !stats[sid].out && c !== '-' && !c.endsWith('o') && c.length < 3; };
+    const ordered = [...studentRoster].sort((a, b) => Number(stillToJump(b.id)) - Number(stillToJump(a.id)));
+    const markBoxes = sid => {
+      const c = cur(sid);
+      if (c === '-') return <span className="text-xs font-bold text-slate-400 px-2">Passed</span>;
+      return (
+        <div className="flex gap-1">
+          {[0, 1, 2].map(i => {
+            const ch = c[i];
+            return (
+              <span key={i} className={`w-7 h-7 rounded-md flex items-center justify-center text-sm font-black ${ch === 'o' ? 'bg-emerald-500 text-white' : ch === 'x' ? 'bg-red-500 text-white' : 'bg-slate-100 dark:bg-slate-700 text-slate-300'}`}>
+                {ch === 'o' ? '✓' : ch === 'x' ? '✗' : i + 1}
+              </span>
+            );
+          })}
+        </div>
+      );
+    };
+    const fmtStats = st => st.best != null ? `${st.best.toFixed(2)}m · ${st.failsAtBest}/${st.totalFails} fails` : (st.totalFails ? `no clearance · ${st.totalFails} fails` : '');
+
+    return (
+      <div className="space-y-4 relative">
+        {kickModal}
+        <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-700 pb-4 gap-3 flex-wrap">
+          <div className="flex items-center gap-3">
+            <Button onClick={handleClose} variant="secondary" className="!px-3 !py-2"><ArrowLeft size={18}/></Button>
+            <div>
+              <h2 className="text-xl font-bold text-slate-900 dark:text-white">{activity.name}</h2>
+              <p className="text-sm text-slate-500 dark:text-slate-400">
+                {activity.ageGroup} {activity.gender} · HIGH JUMP
+                {currentRecord && <span className="ml-2 text-amber-600 dark:text-amber-400">Record {currentRecord.record_value}m ({currentRecord.record_holder})</span>}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            {isLocked && <span className="text-xs text-amber-600 dark:text-amber-400 flex items-center gap-1"><Lock size={11}/> Event locked by organiser</span>}
+            {lastSavedTime && hjUnsaved.size === 0 && <span className="text-xs text-emerald-600 dark:text-emerald-400 flex items-center gap-1"><CheckCircle2 size={11}/> Saved {lastSavedTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>}
+          </div>
+        </div>
+
+        {hjUnsaved.size > 0 && (
+          <div className="flex items-center gap-3 bg-red-50 dark:bg-red-900/30 border border-red-300 dark:border-red-700 rounded-xl px-4 py-3">
+            <AlertTriangle size={20} className="text-red-600 dark:text-red-400 shrink-0"/>
+            <p className="flex-1 text-sm font-semibold text-red-700 dark:text-red-300">{hjUnsaved.size} athlete{hjUnsaved.size !== 1 ? 's' : ''} not saved — check the connection.</p>
+            <button onClick={() => [...hjUnsaved].forEach(sid => hjPersist(sid, hjMarks[sid] || {}))}
+              className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white text-sm font-bold rounded-lg transition-colors shrink-0">Retry</button>
+          </div>
+        )}
+
+        {/* Bar heights */}
+        <div className="bg-white/60 dark:bg-slate-800/60 border border-white/80 dark:border-slate-700 rounded-xl p-3 space-y-2">
+          <p className="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Bar height</p>
+          {hjHeights.length === 0 ? (
+            <div className="flex gap-2">
+              <input type="number" inputMode="decimal" step="0.01" placeholder="Starting height, e.g. 0.80" value={hjStartInput}
+                onChange={e => setHjStartInput(e.target.value)} onKeyDown={e => e.key === 'Enter' && hjAddHeight(hjStartInput)}
+                className="flex-1 px-3 py-2.5 border border-slate-300 dark:border-slate-600 rounded-lg outline-none bg-white dark:bg-slate-700 dark:text-white text-sm"/>
+              <button onClick={() => hjAddHeight(hjStartInput)} disabled={isLocked}
+                className="px-4 py-2.5 bg-sky-500 hover:bg-sky-600 text-white rounded-lg text-sm font-semibold transition-colors">Start</button>
+            </div>
+          ) : (
+            <div className="flex flex-wrap gap-2 items-center">
+              {hjHeights.map(h => (
+                <button key={h} onClick={() => setHjActive(h)}
+                  className={`px-3 py-2 rounded-lg text-sm font-bold font-mono transition-colors ${hjActive === h ? 'bg-sky-500 text-white shadow' : 'bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-600'}`}>
+                  {h}m
+                </button>
+              ))}
+              {!isLocked && (
+                <button onClick={() => hjAddHeight(nextHeight)}
+                  className="px-3 py-2 rounded-lg text-sm font-bold border-2 border-dashed border-sky-300 dark:border-sky-700 text-sky-600 dark:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-900/30">
+                  + {nextHeight}m
+                </button>
+              )}
+              {!isLocked && (
+                <div className="flex gap-1">
+                  <input type="number" inputMode="decimal" step="0.01" placeholder="Other" value={hjStartInput}
+                    onChange={e => setHjStartInput(e.target.value)} onKeyDown={e => e.key === 'Enter' && hjAddHeight(hjStartInput)}
+                    className="w-20 px-2 py-2 border border-slate-300 dark:border-slate-600 rounded-lg outline-none bg-white dark:bg-slate-700 dark:text-white text-sm"/>
+                  {hjStartInput && <button onClick={() => hjAddHeight(hjStartInput)} className="px-2 py-2 text-sm font-semibold text-sky-600">Add</button>}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {isLoading ? (
+          <div className="text-center py-12"><Loader2 className="animate-spin mx-auto text-slate-400" size={28}/></div>
+        ) : studentRoster.length === 0 ? (
+          <p className="text-center py-12 text-slate-500 text-sm">No students qualify.</p>
+        ) : (
+          <div className="space-y-2">
+            {ordered.map(student => {
+              const st = stats[student.id];
+              const c = cur(student.id);
+              const canAttempt = !!hjActive && !isLocked && stillToJump(student.id);
+              const canPass = !!hjActive && !isLocked && !c && !st.out;
+              const canUndo = !!hjActive && !isLocked && !!c;
+              return (
+                <div key={student.id} className={`rounded-xl border p-3 ${st.out ? 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40 opacity-70' : canAttempt ? 'border-sky-200 dark:border-sky-800 bg-white/80 dark:bg-slate-800/60' : 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/60 dark:bg-emerald-900/10'}`}>
+                  <div className="flex items-center gap-3">
+                    <div className="flex-1 min-w-0">
+                      <p className="text-sm font-semibold text-slate-800 dark:text-slate-100 truncate">
+                        {rankMap[student.id] && <span className="mr-1.5 text-sky-600 dark:text-sky-400">#{rankMap[student.id]}</span>}
+                        {student.first_name} {student.last_name}
+                        {st.out && <span className="ml-2 text-xs font-bold text-red-500">OUT</span>}
+                      </p>
+                      <p className="text-xs text-slate-400 mt-0.5 flex items-center gap-1.5">
+                        <span className={`inline-block w-2 h-2 rounded-full ${getHouseColor(student.house, houseColors)}`}/>
+                        {student.house} · {student.class}
+                        {fmtStats(st) && <span className="ml-1 font-mono text-emerald-600 dark:text-emerald-400">{fmtStats(st)}</span>}
+                      </p>
+                    </div>
+                    {hjActive && markBoxes(student.id)}
+                    {kickButton(student.id)}
+                  </div>
+                  {hjActive && !st.out && (canAttempt || canPass || canUndo) && (
+                    <div className="flex gap-2 mt-2">
+                      <button onClick={() => hjTap(student.id, 'o')} disabled={!canAttempt}
+                        className="flex-1 py-2.5 rounded-lg bg-emerald-500 hover:bg-emerald-600 disabled:opacity-30 text-white text-sm font-bold touch-manipulation">✓ Clear</button>
+                      <button onClick={() => hjTap(student.id, 'x')} disabled={!canAttempt}
+                        className="flex-1 py-2.5 rounded-lg bg-red-500 hover:bg-red-600 disabled:opacity-30 text-white text-sm font-bold touch-manipulation">✗ Fail</button>
+                      <button onClick={() => hjTap(student.id, '-')} disabled={!canPass}
+                        className="px-3 py-2.5 rounded-lg border border-slate-300 dark:border-slate-600 disabled:opacity-30 text-slate-600 dark:text-slate-300 text-sm font-semibold touch-manipulation">Pass</button>
+                      <button onClick={() => hjTap(student.id, 'undo')} disabled={!canUndo} title="Undo last entry at this height"
+                        className="px-3 py-2.5 rounded-lg border border-slate-300 dark:border-slate-600 disabled:opacity-30 text-slate-600 dark:text-slate-300 text-sm font-semibold touch-manipulation">↶</button>
+                    </div>
+                  )}
+                  {hjActive && st.out && canUndo && (
+                    <button onClick={() => hjTap(student.id, 'undo')} className="mt-2 text-xs font-semibold text-slate-500 underline">Undo last entry at {hjActive}m</button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {ranked.length > 0 && (
+          <div className="bg-white/60 dark:bg-slate-800/60 border border-white/80 dark:border-slate-700 rounded-xl p-3">
+            <p className="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-2">Standings (count-back: fails at best height, then total fails)</p>
+            <div className="space-y-1">
+              {ranked.map(s => (
+                <div key={s.id} className="flex items-center gap-2 text-sm">
+                  <span className="w-7 font-bold text-sky-600 dark:text-sky-400">#{rankMap[s.id]}</span>
+                  <span className="flex-1 truncate text-slate-700 dark:text-slate-200">{s.first_name} {s.last_name} <span className="text-xs text-slate-400">{s.house}</span></span>
+                  <span className="font-mono text-xs text-slate-500 dark:text-slate-400">{fmtStats(stats[s.id])}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+        {excludedBar}
+      </div>
+    );
+  }
+
   // --- MULTI-ATTEMPT UI ---
   if (!isTrial && activity.attemptsEnabled) {
     const max = activity.maxAttempts || 3;
@@ -5129,6 +5516,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
       <div className="space-y-4 relative">
         <ConfirmModal isOpen={showUnsavedWarning} title="Unsaved Scores" message="You have scores that haven't been saved yet. Leave anyway?" confirmText="Leave" onConfirm={confirmClose} onCancel={() => setShowUnsavedWarning(false)}/>
         <ConfirmModal isOpen={showUnsavedHeatModal} title="Unsaved Scores" message="You have unsaved scores for this heat. Switch heat without saving?" confirmText="Switch anyway" onConfirm={() => { setShowUnsavedHeatModal(false); setActiveHeat(pendingHeat); setScores({}); setIsDirty(false); setPendingHeat(null); }} onCancel={() => { setShowUnsavedHeatModal(false); setPendingHeat(null); }}/>
+        {kickModal}
 
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-700 pb-4">
@@ -5136,7 +5524,9 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
             <Button onClick={handleClose} variant="secondary" className="!px-3 !py-2"><ArrowLeft size={18}/></Button>
             <div>
               <h2 className="text-xl font-bold text-slate-900 dark:text-white">{activity.name}</h2>
-              <p className="text-sm text-slate-500 dark:text-slate-400">{activity.ageGroup} {activity.gender} · {activity.type.toUpperCase()} · {attUnit}</p>
+              <p className="text-sm text-slate-500 dark:text-slate-400">{activity.ageGroup} {activity.gender} · {activity.type.toUpperCase()} · {attUnit}
+                {currentRecord && <span className="ml-2 text-amber-600 dark:text-amber-400">Record {currentRecord.record_value}{attUnit} ({currentRecord.record_holder})</span>}
+              </p>
             </div>
           </div>
           <div className="flex items-center gap-2">
@@ -5196,6 +5586,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                         {thisAttemptDone ? 'Edit' : 'Enter'}
                       </button>
                     )}
+                    {!isTiebreak && kickButton(student.id)}
                   </div>
                   {isActive && (
                     <div className="px-3 pb-3 flex items-center gap-2 border-t border-sky-200 dark:border-sky-800 pt-2 mt-0">
@@ -5255,6 +5646,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
             </button>
           </div>
         )}
+        {excludedBar}
       </div>
     );
   }
@@ -5276,29 +5668,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
         onConfirm={confirmClose}
         onCancel={() => setShowUnsavedWarning(false)}
       />
-      {/* DNF/DNS/DQ status picker */}
-      {modalConfig.isOpen && modalConfig.type === 'kick' && (
-        <div className="fixed inset-0 bg-slate-900/70 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-          <div className="bg-white dark:bg-slate-800 rounded-2xl shadow-2xl max-w-xs w-full border border-slate-200 dark:border-slate-700 p-6">
-            <h3 className="text-lg font-bold text-slate-900 dark:text-white mb-1">Mark Student Out</h3>
-            <p className="text-sm text-slate-500 dark:text-slate-400 mb-5">Choose a reason for removing this student from the roster.</p>
-            <div className="grid grid-cols-3 gap-3 mb-5">
-              {[['DNS','Did Not Start','slate'],['DNF','Did Not Finish','amber'],['DQ','Disqualified','purple']].map(([code, label, color]) => (
-                <button key={code} onClick={() => executeKick(code)}
-                  className={`flex flex-col items-center gap-1.5 p-3 rounded-xl border-2 font-bold transition-colors
-                    ${color === 'slate' ? 'border-slate-300 hover:border-slate-500 hover:bg-slate-50 dark:border-slate-600 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200' :
-                      color === 'amber' ? 'border-amber-300 hover:border-amber-500 hover:bg-amber-50 dark:border-amber-700 dark:hover:bg-amber-900/20 text-amber-700 dark:text-amber-300' :
-                      'border-purple-300 hover:border-purple-500 hover:bg-purple-50 dark:border-purple-700 dark:hover:bg-purple-900/20 text-purple-700 dark:text-purple-300'}`}>
-                  <span className="text-lg font-black">{code}</span>
-                  <span className="text-[10px] font-semibold text-center leading-tight opacity-70">{label}</span>
-                </button>
-              ))}
-            </div>
-            <button onClick={() => setModalConfig({ isOpen: false, type: null, payload: null })}
-              className="w-full py-2 text-sm text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 font-medium">Cancel</button>
-          </div>
-        </div>
-      )}
+      {kickModal}
 
       <div className="flex flex-col sm:flex-row sm:items-center justify-between border-b border-slate-200 pb-4 gap-4">
         <div className="flex items-center gap-4">
@@ -5611,14 +5981,15 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                             </div>
                           ) : (
                             <div className="flex items-center gap-1">
+                              {isTimedRace && renderRankSelect(student, 'sm')}
                               <input
-                                id={`score-input-${student.id}`} type="number" inputMode="decimal" step="0.01"
+                                id={`score-input-${student.id}`} type="number" inputMode="decimal" step="any"
                                 value={scores[student.id] || ''} placeholder="0.00"
                                 onChange={(e) => handleScoreChange(student.id, e.target.value)}
                                 onKeyDown={(e) => handleKeyDown(e, nextId)}
-                                className="w-24 px-3 py-3 border border-slate-200 dark:border-slate-600 rounded-xl focus:ring-2 focus:ring-sky-400 outline-none text-right font-mono text-base bg-slate-50 dark:bg-slate-700 dark:text-white focus:bg-white dark:focus:bg-slate-600 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                                className={`w-24 px-3 py-3 border rounded-xl focus:ring-2 focus:ring-sky-400 outline-none text-right font-mono text-base dark:text-white focus:bg-white dark:focus:bg-slate-600 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none ${adjustedIds.has(student.id) ? 'border-amber-300 bg-amber-50 dark:bg-amber-900/20 dark:border-amber-700' : 'border-slate-200 dark:border-slate-600 bg-slate-50 dark:bg-slate-700'}`}
                               />
-                              <span className="text-xs text-slate-400 font-medium">{unitLabel}</span>
+                              <span className="text-xs text-slate-400 font-medium">{adjustedIds.has(student.id) ? <span className="text-amber-600 font-bold">adj</span> : unitLabel}</span>
                               {isHybridTrack && (
                                 <button onClick={() => togglePositionMode(student.id)} title="No time — enter position instead"
                                   className="p-1.5 rounded-lg text-slate-300 hover:text-sky-500 hover:bg-sky-50 dark:hover:bg-sky-900/20 transition-colors touch-manipulation" >
@@ -5668,7 +6039,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                         <th className="px-3 py-3 font-semibold text-center w-28 text-amber-600 dark:text-amber-400">Jump-off</th>
                       </>
                     ) : (
-                      <th className="px-4 py-3 font-semibold w-48 text-right">Result ({unitLabel})</th>
+                      <th className="px-4 py-3 font-semibold w-48 text-right">{isTimedRace ? `Position · Time (${unitLabel})` : `Result (${unitLabel})`}</th>
                     )}
                     {!isTrial && <th className="px-4 py-3 w-12"></th>}
                   </tr>
@@ -5826,14 +6197,15 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                                       {savedStudentIds.has(student.id) && positionOverrides[student.id] === undefined && (
                                         <CheckCircle2 size={15} className="text-emerald-500 flex-shrink-0"/>
                                       )}
+                                      {isTimedRace && renderRankSelect(student)}
                                       <input
-                                        id={`score-input-${student.id}`} type="number" inputMode="decimal" step="0.01"
+                                        id={`score-input-${student.id}`} type="number" inputMode="decimal" step="any"
                                         value={scores[student.id] || ''} placeholder="0.00"
                                         onChange={(e) => handleScoreChange(student.id, e.target.value)}
                                         onKeyDown={(e) => handleKeyDown(e, nextId)}
-                                        className="w-28 px-3 py-3 border border-slate-200 dark:border-slate-600 rounded-xl focus:ring-2 focus:ring-sky-400 outline-none text-right font-mono text-base bg-slate-50 dark:bg-slate-700 dark:text-white focus:bg-white dark:focus:bg-slate-600 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                                        className={`w-28 px-3 py-3 border rounded-xl focus:ring-2 focus:ring-sky-400 outline-none text-right font-mono text-base dark:text-white focus:bg-white dark:focus:bg-slate-600 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none ${adjustedIds.has(student.id) ? 'border-amber-300 bg-amber-50 dark:bg-amber-900/20 dark:border-amber-700' : 'border-slate-200 dark:border-slate-600 bg-slate-50 dark:bg-slate-700'}`}
                                       />
-                                      <span className="text-xs text-slate-400 font-medium w-8 text-left">{unitLabel}</span>
+                                      <span className="text-xs text-slate-400 font-medium w-8 text-left">{adjustedIds.has(student.id) ? <span className="text-amber-600 font-bold">adj</span> : unitLabel}</span>
                                       {isHybridTrack && (
                                         <button onClick={() => togglePositionMode(student.id)} title="No time — enter position instead"
                                           className="p-1.5 rounded-lg text-slate-300 hover:text-sky-500 hover:bg-sky-50 dark:hover:bg-sky-900/20 transition-colors">
@@ -5860,20 +6232,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                 </tbody>
               </table>
             </div>
-            {!isTrial && eventAbsentees.length > 0 && (
-              <div className="bg-red-50 dark:bg-red-900/20 border-t border-red-100 dark:border-red-900/40 p-3 text-xs flex flex-wrap gap-2 items-center">
-                <span className="font-bold text-red-800 dark:text-red-300">Excluded:</span>
-                {eventAbsentees.map(({ id, status }) => {
-                  const s = kickedNamesCache[id] || { first_name: 'Unknown', last_name: 'Student' };
-                  const statusColor = status === 'DQ' ? 'text-purple-600 border-purple-200 bg-white' : status === 'DNF' ? 'text-amber-600 border-amber-200 bg-white' : 'text-red-600 border-red-200 bg-white';
-                  return (
-                    <button key={id} onClick={() => executeUndoKick(id)} className={`flex items-center gap-1 border px-2 py-1 rounded hover:opacity-80 transition-colors ${statusColor}`} title="Tap to restore">
-                      <UserPlus size={12}/> {s.first_name} {s.last_name.charAt(0) ? s.last_name.charAt(0)+'.' : ''} <span className="font-bold ml-0.5">· {status}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
+            {excludedBar}
           </>
         )}
       </Card>
