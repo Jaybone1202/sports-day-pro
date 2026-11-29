@@ -27,6 +27,104 @@ const fetchAllRows = async (table, columns, orderCols, applyFilters = q => q) =>
 const fetchAllTrialResults = (trialIds, columns) =>
   fetchAllRows('trial_results', columns, ['trial_id', 'student_id', 'activity_name'], q => q.in('trial_id', trialIds));
 
+// ==========================================
+// ATHLETE SELECTION — the single source of truth for who competes in each event.
+// Used by the Athletes List (screen + print) and the sports day entry roster so they always agree.
+// ==========================================
+
+// "U10 100m - Boys" → "100m", so trial results without a session link still match events by name
+const stripActName = n => n ? n.replace(/^(u\d+|under\s*\d+)\s+/i, '').replace(/^(boys|girls|male|female|open)\s+/i, '').replace(/\s*-\s*(boys|girls|male|female)\s*$/i, '').trim().toLowerCase() : '';
+// Tied results rank alphabetically by surname, then first name
+const byName = (a, b) => (a?.last_name || '').localeCompare(b?.last_name || '') || (a?.first_name || '').localeCompare(b?.first_name || '');
+// Strips "(Open)" so "U14 (Open)" compares equal to a student's "U14"
+const normAg = ag => (ag || '').replace(/\s*\([^)]*\)\s*$/g, '').trim().toLowerCase();
+const isRelayEaOf = ea => ea?.activity_type === 'relay' || /relay/i.test(ea?.name || '');
+const isTrackEaOf = ea => !isRelayEaOf(ea) && (ea?.activity_type === 'track' || (!ea?.activity_type && ea?.unit === 'seconds'));
+const SPRINT_HEAT_GROUP = 3; // runners per house per sprint heat
+
+// Relay teams come from sprint times in the relay's own age/gender sprint event. A result linked to that
+// event counts whatever the child's age group, so U13s who run in the U14 (Open) sprint feed its relay.
+const isRelaySource = (r, s, relayEa, eventActivities) => {
+  if (!s || s.gender?.toLowerCase() !== relayEa.gender?.toLowerCase()) return false;
+  const srcEas = (eventActivities || []).filter(e =>
+    isTrackEaOf(e) && normAg(e.age_group) === normAg(relayEa.age_group) && e.gender?.toLowerCase() === relayEa.gender?.toLowerCase()
+  );
+  const sameAge = normAg(s.age_group) === normAg(relayEa.age_group);
+  const stripped = stripActName(r.activity_name);
+  return srcEas.some(te => r.event_activity_id === te.id || (sameAge && stripped === te.name.toLowerCase()));
+};
+
+// Ranks each event's trial results per house. Sprints: every runner gets a heat (3 per house per heat,
+// heat 1 = championship). Other events: top participants_per_house are selected, the next is reserve.
+// Returns { [eventActivityId]: [{ student_id, student, result_value, selected, houseRank, heat }] }.
+const computeSelections = (eventActivities, students, results, targets = eventActivities) => {
+  const studentMap = {};
+  (students || []).forEach(s => { studentMap[s.id] = s; });
+  const out = {};
+  (targets || []).forEach(ea => {
+    const isRelay = isRelayEaOf(ea);
+    const isTrack = isTrackEaOf(ea);
+    const higherIsBetter = (isRelay || ea.activity_type === 'track' || ea.activity_type === 'long_distance') ? false : ea.higher_is_better !== false;
+    const val = r => parseFloat(r.result_value) || 0;
+    const best = {};
+    (results || []).forEach(r => {
+      const s = studentMap[r.student_id];
+      if (!s || val(r) <= 0) return; // a 0/blank must never displace a valid result
+      const matches = isRelay
+        ? isRelaySource(r, s, ea, eventActivities)
+        : r.event_activity_id === ea.id || (stripActName(r.activity_name) === ea.name.toLowerCase() && normAg(s.age_group) === normAg(ea.age_group) && s.gender?.toLowerCase() === ea.gender?.toLowerCase());
+      if (!matches) return;
+      const ex = best[r.student_id];
+      if (!ex || (higherIsBetter ? val(r) > val(ex) : val(r) < val(ex))) best[r.student_id] = { ...r, student: s };
+    });
+    const ranked = Object.values(best).sort((a, b) => (higherIsBetter ? val(b) - val(a) : val(a) - val(b)) || byName(a.student, b.student));
+    const limit = isRelay ? (ea.participants_per_house || 4) : (ea.participants_per_house || null);
+    const houseCounts = {};
+    out[ea.id] = ranked.map(r => {
+      const house = r.student.house || 'Unknown';
+      houseCounts[house] = (houseCounts[house] || 0) + 1;
+      const houseRank = houseCounts[house];
+      if (isTrack) {
+        const heat = Math.ceil(houseRank / SPRINT_HEAT_GROUP);
+        return { ...r, selected: heat === 1, houseRank, heat };
+      }
+      return { ...r, selected: limit ? houseRank <= limit : true, houseRank: limit ? houseRank : null, heat: null };
+    });
+  });
+  return out;
+};
+
+// Loads everything computeSelections needs for a school — trial results are linked to events via their sessions
+const loadSelectionData = async (schoolId, studentColumns = 'id, first_name, last_name, class, age_group, gender, house') => {
+  const [{ data: evData }, { data: trialData }] = await Promise.all([
+    supabase.from('events').select('id').eq('school_id', schoolId),
+    supabase.from('trials').select('id').eq('school_id', schoolId),
+  ]);
+  const eventIds = (evData || []).map(e => e.id);
+  const trialIds = (trialData || []).map(t => t.id);
+  const [{ data: eaData, error: eaErr }, { data: stuData }, { data: resData }, { data: sesData, error: sesErr }] = await Promise.all([
+    eventIds.length
+      ? supabase.from('event_activities').select('id, name, age_group, gender, participants_per_house, higher_is_better, unit, activity_type').in('event_id', eventIds).order('name')
+      : Promise.resolve({ data: [] }),
+    fetchAllRows('students', studentColumns, ['id'], q => q.eq('school_id', schoolId)),
+    trialIds.length
+      ? fetchAllTrialResults(trialIds, 'student_id, activity_name, result_value, unit, trial_id')
+      : Promise.resolve({ data: [] }),
+    trialIds.length
+      ? fetchAllRows('trial_activity_sessions', 'trial_id, activity_name, event_activity_id', ['trial_id', 'activity_name'], q => q.in('trial_id', trialIds).not('event_activity_id', 'is', null))
+      : Promise.resolve({ data: [] }),
+  ]);
+  if (eaErr) throw eaErr;
+  if (sesErr) throw sesErr;
+  const sesMap = {};
+  (sesData || []).forEach(s => { sesMap[`${s.trial_id}|${s.activity_name}`] = s.event_activity_id; });
+  return {
+    eventActivities: eaData || [],
+    students: stuData || [],
+    results: (resData || []).map(r => ({ ...r, event_activity_id: sesMap[`${r.trial_id}|${r.activity_name}`] || null })),
+  };
+};
+
 import {
   Trophy,
   Users,
@@ -222,10 +320,15 @@ const calculateStandings = (results, activities, houseColors) => {
     const val = r => parseFloat(r.result_value);
     actResults.sort((a, b) => lowerIsBetter ? val(a) - val(b) : val(b) - val(a));
 
-    actResults.forEach((res, index) => {
+    // Sprints: only the championship heat (heat 1, or results saved without a heat) is placed 7-5-4-3-2-1;
+    // every runner in a later heat gets 1 point regardless of time
+    let place = 0;
+    actResults.forEach(res => {
       const studentData = (Array.isArray(res.students) ? res.students[0] : res.students) || {};
       const house = studentData.house || 'Unassigned';
-      let pts = index < POINTS_MAP.length ? POINTS_MAP[index] : 1;
+      const laterHeat = act.activity_type === 'track' && res.heat > 1;
+      let pts = laterHeat ? 1 : (place < POINTS_MAP.length ? POINTS_MAP[place] : 1);
+      if (!laterHeat) place++;
       if (res.is_new_record) pts += RECORD_BONUS_POINTS;
       res.calculated_points = pts;
       if (house !== 'Unassigned') {
@@ -3123,30 +3226,14 @@ const AthletesListModule = ({ user, showToast, onBack }) => {
     const load = async () => {
       setIsLoading(true);
       try {
-        const { data: evData } = await supabase.from('events').select('id').eq('school_id', user.school_id);
-        const eventIds = (evData || []).map(e => e.id);
-        const { data: trialData } = await supabase.from('trials').select('id').eq('school_id', user.school_id);
-        const trialIds = (trialData || []).map(t => t.id);
-        const [{ data: eaData }, { data: stuData }, { data: resData }, { data: hcData }, { data: sesData }] = await Promise.all([
-          eventIds.length
-            ? supabase.from('event_activities').select('id, name, age_group, gender, participants_per_house, higher_is_better, unit, activity_type').in('event_id', eventIds).order('name')
-            : Promise.resolve({ data: [] }),
-          fetchAllRows('students', 'id, first_name, last_name, class, age_group, gender, house', ['id'], q => q.eq('school_id', user.school_id)),
-          trialIds.length
-            ? fetchAllTrialResults(trialIds, 'student_id, activity_name, result_value, unit, trial_id')
-            : Promise.resolve({ data: [] }),
+        const [sel, { data: hcData }] = await Promise.all([
+          loadSelectionData(user.school_id),
           supabase.from('school_houses').select('*').eq('school_id', user.school_id),
-          trialIds.length
-            ? supabase.from('trial_activity_sessions').select('trial_id, activity_name, event_activity_id').in('trial_id', trialIds).not('event_activity_id', 'is', null).limit(5000)
-            : Promise.resolve({ data: [] }),
         ]);
-        setEventActivities(eaData || []);
-        setStudents(stuData || []);
-        // sesMap: "trialId|activityName" -> event_activity_id
-        const sesMap = {};
-        (sesData || []).forEach(s => { sesMap[`${s.trial_id}|${s.activity_name}`] = s.event_activity_id; });
-        // Enrich results with event_activity_id from sessions
-        setResults((resData || []).map(r => ({ ...r, event_activity_id: sesMap[`${r.trial_id}|${r.activity_name}`] || null })));
+        const eaData = sel.eventActivities;
+        setEventActivities(eaData);
+        setStudents(sel.students);
+        setResults(sel.results);
         const map = {};
         (hcData || []).forEach(h => { map[h.house_name] = h.house_color; });
         setHouseColors(map);
@@ -3166,87 +3253,18 @@ const AthletesListModule = ({ user, showToast, onBack }) => {
     return m;
   }, [students]);
 
-  const isRelayEa = selectedEa?.activity_type === 'relay' || /relay/i.test(selectedEa?.name || '');
-
-  // Strip verbose activity name format "U10 100m - Boys" → "100m"
-  // so results from trials without session mappings still match EAs by name
-  const stripActName = n => n ? n.replace(/^(u\d+|under\s*\d+)\s+/i, '').replace(/^(boys|girls|male|female|open)\s+/i, '').replace(/\s*-\s*(boys|girls|male|female)\s*$/i, '').trim().toLowerCase() : '';
-
-  // Tied results rank alphabetically by surname, then first name
-  const byName = (a, b) => (a?.last_name || '').localeCompare(b?.last_name || '') || (a?.first_name || '').localeCompare(b?.first_name || '');
-
-  // Strips "(Open)" so "U14 (Open)" compares equal to a student's "U14"
-  const normAg = ag => (ag||'').replace(/\s*\([^)]*\)\s*$/g, '').trim().toLowerCase();
-
-  // Relay teams come from sprint times in the relay's own age/gender sprint event. A result linked to that
-  // event counts whatever the child's age group, so U13s who run in the U14 (Open) sprint feed its relay.
-  const isRelaySource = (r, s, relayEa) => {
-    if (!s || s.gender?.toLowerCase() !== relayEa.gender?.toLowerCase()) return false;
-    const srcEas = (eventActivities || []).filter(e =>
-      (e.activity_type === 'track' || (!e.activity_type && e.unit === 'seconds')) &&
-      normAg(e.age_group) === normAg(relayEa.age_group) && e.gender?.toLowerCase() === relayEa.gender?.toLowerCase()
-    );
-    const sameAge = normAg(s.age_group) === normAg(relayEa.age_group);
-    const stripped = stripActName(r.activity_name);
-    return srcEas.some(te => r.event_activity_id === te.id || (sameAge && stripped === te.name.toLowerCase()));
-  };
-
-  const rankedAthletes = React.useMemo(() => {
-    if (!selectedEa) return [];
-    // Relay: source from sprint results for same age_group/gender instead of own results
-    const isRelay = selectedEa.activity_type === 'relay' || /relay/i.test(selectedEa.name || '');
-    const higherIsBetter = isRelay ? false
-      : (selectedEa.activity_type === 'track' || selectedEa.activity_type === 'long_distance') ? false
-      : selectedEa.higher_is_better !== false;
-    const resultPool = (results || []).filter(r => {
-      const s = studentMap[r.student_id];
-      if (isRelay) return isRelaySource(r, s, selectedEa);
-      if (r.event_activity_id === selectedEa.id) return true;
-      const stripped = stripActName(r.activity_name);
-      return stripped === selectedEa.name.toLowerCase() && s?.age_group === selectedEa.age_group && s?.gender === selectedEa.gender;
-    });
-    return resultPool
-      .map(r => ({ ...r, student: studentMap[r.student_id] }))
-      .filter(r => r.student)
-      .reduce((acc, r) => {
-        const existing = acc.find(x => x.student_id === r.student_id);
-        if (!existing) { acc.push(r); return acc; }
-        const better = higherIsBetter
-          ? (parseFloat(r.result_value) || 0) > (parseFloat(existing.result_value) || 0)
-          : (parseFloat(r.result_value) || 0) < (parseFloat(existing.result_value) || 0);
-        if (better) { acc[acc.indexOf(existing)] = r; }
-        return acc;
-      }, [])
-      .filter(r => parseFloat(r.result_value) > 0)
-      .sort((a, b) => (higherIsBetter
-        ? (parseFloat(b.result_value) || 0) - (parseFloat(a.result_value) || 0)
-        : (parseFloat(a.result_value) || 0) - (parseFloat(b.result_value) || 0)
-      ) || byName(a.student, b.student));
-  }, [results, selectedEa, studentMap, eventActivities]);
-
-  // Per-house selection: mark each athlete as selected if they're in the top N for their house
-  // Relay defaults to 4 per house if participants_per_house not set
+  const isRelayEa = isRelayEaOf(selectedEa);
   const perHouseLimit = isRelayEa
     ? (selectedEa?.participants_per_house || 4)
     : (selectedEa?.participants_per_house || null);
-  const isTrackEa = !isRelayEa && (selectedEa?.activity_type === 'track' || (!selectedEa?.activity_type && selectedEa?.unit === 'seconds'));
-  const SPRINT_HEAT_GROUP = 3; // students per house per heat
-  const rankedAthletesWithSelection = React.useMemo(() => {
-    if (!isTrackEa && !perHouseLimit) return rankedAthletes.map(r => ({ ...r, selected: null, houseRank: null, heat: null }));
-    const houseCounts = {};
-    return rankedAthletes.map(r => {
-      const hasValidResult = parseFloat(r.result_value) > 0;
-      if (!hasValidResult) return { ...r, selected: false, houseRank: null, heat: null };
-      const house = r.student?.house || 'Unknown';
-      houseCounts[house] = (houseCounts[house] || 0) + 1;
-      const houseRank = houseCounts[house];
-      if (isTrackEa) {
-        const heat = Math.ceil(houseRank / SPRINT_HEAT_GROUP);
-        return { ...r, selected: heat === 1, houseRank, heat };
-      }
-      return { ...r, selected: houseRank <= perHouseLimit, houseRank, heat: null };
-    });
-  }, [rankedAthletes, perHouseLimit, isTrackEa]);
+  const isTrackEa = isTrackEaOf(selectedEa);
+
+  // Same selection the print and the sports day entry roster use
+  const selections = React.useMemo(
+    () => computeSelections(eventActivities, students, results),
+    [eventActivities, students, results]);
+  const rankedAthletesWithSelection = selections[selectedEaId] || [];
+  const rankedAthletes = rankedAthletesWithSelection;
 
   const selectClass = "px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-xl text-sm bg-white dark:bg-slate-700 dark:text-white outline-none focus:ring-2 focus:ring-sky-500";
 
@@ -3265,48 +3283,7 @@ const AthletesListModule = ({ user, showToast, onBack }) => {
           <button onClick={() => {
             // Compute ranked + selected athletes for every EA
             const escHtml = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-            // Build eaAthletes: eaId -> [{student, result_value, unit, selected, houseRank}]
-            const eaAthletes = {};
-            (eventActivities || []).forEach(ea => {
-              const isRelay = ea.activity_type === 'relay' || /relay/i.test(ea.name || '');
-              const higherIsBetter = (isRelay || ea.activity_type === 'track' || ea.activity_type === 'long_distance') ? false : ea.higher_is_better !== false;
-              const ranked = (results || [])
-                .filter(r => {
-                  const s = studentMap[r.student_id];
-                  if (isRelay) return isRelaySource(r, s, ea);
-                  const strippedR = stripActName(r.activity_name);
-                  return r.event_activity_id === ea.id || (strippedR === ea.name.toLowerCase() && normAg(s?.age_group) === normAg(ea.age_group) && s?.gender?.toLowerCase() === ea.gender?.toLowerCase());
-                })
-                .map(r => ({ ...r, student: studentMap[r.student_id] }))
-                .filter(r => r.student)
-                .reduce((acc, r) => {
-                  const val = parseFloat(r.result_value) || 0;
-                  if (val <= 0) return acc; // skip zero/null results — a 0 must never displace a valid time
-                  const ex = acc.find(x => x.student_id === r.student_id);
-                  if (!ex) { acc.push(r); return acc; }
-                  const better = higherIsBetter ? val > (parseFloat(ex.result_value)||0) : val < (parseFloat(ex.result_value)||0);
-                  if (better) acc[acc.indexOf(ex)] = r;
-                  return acc;
-                }, [])
-                .filter(r => parseFloat(r.result_value) > 0)
-                .sort((a,b) => (higherIsBetter ? (parseFloat(b.result_value)||0)-(parseFloat(a.result_value)||0) : (parseFloat(a.result_value)||0)-(parseFloat(b.result_value)||0)) || byName(a.student, b.student));
-              const limit = isRelay ? (ea.participants_per_house || 4) : (ea.participants_per_house || null);
-              const isTrack = !isRelay && (ea.activity_type === 'track' || (!ea.activity_type && ea.unit === 'seconds'));
-              const HEAT_GROUP = 3;
-              const houseCounts = {};
-              eaAthletes[ea.id] = ranked.map(r => {
-                const hasValidResult = parseFloat(r.result_value) > 0;
-                if (!hasValidResult) return { ...r, selected: false, houseRank: null, heat: null };
-                const house = r.student?.house || 'Unknown';
-                houseCounts[house] = (houseCounts[house] || 0) + 1;
-                const houseRank = houseCounts[house];
-                if (isTrack) {
-                  const heat = Math.ceil(houseRank / HEAT_GROUP);
-                  return { ...r, selected: heat === 1, houseRank, heat };
-                }
-                return { ...r, selected: limit ? houseRank <= limit : true, houseRank: limit ? houseRank : null, heat: null };
-              });
-            });
+            const eaAthletes = selections;
             // Build class sections
             // Grade 3 classes (e.g. "3.1") don't compete, so they're left off the class lists
             const allClasses = [...new Set((students||[]).map(s => s.class||'No Class'))].filter(c => !/^3\b/.test(c)).sort();
@@ -4474,7 +4451,8 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
   const [sortConfig, setSortConfig]         = useState({ key: 'last_name', direction: 'asc', secondaryKey: null });
   const [modalConfig, setModalConfig]       = useState({ isOpen: false, type: null, payload: null });
   const [eventAbsentees, setEventAbsentees] = useState([]);
-  const [heatSize, setHeatSize]             = useState('All');
+  // Sprints on sports day open in the heats printed on the Athletes List
+  const [heatSize, setHeatSize]             = useState(!isTrial && activity.type === 'track' ? 'planned' : 'All');
   const [manualHeats, setManualHeats]       = useState({});
   const [activeHeat, setActiveHeat]         = useState(1);
   const [savedHeats, setSavedHeats]         = useState(new Set());
@@ -4673,46 +4651,18 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
         setEventAbsentees(absentList);
         const absentIds = absentList.map(a => a.id);
 
-        let sQuery = supabase.from('students').select('*').eq('school_id', user.school_id)
-          .eq('age_group', (activity.ageGroup||'').replace(' (Open)','').trim());
-        if (activity.gender === 'Boys')  sQuery = sQuery.eq('gender', 'Boys');
-        if (activity.gender === 'Girls') sQuery = sQuery.eq('gender', 'Girls');
-        const { data: potential } = await sQuery;
-
-        let matchName = activity.name.trim();
-        if (matchName.toLowerCase().endsWith('s') && matchName.length > 3) matchName = matchName.slice(0, -1);
-        // Scope to this school's trials only — prevents cross-school data leaking into roster
-        const { data: schoolTrials } = await supabase.from('trials').select('id').eq('school_id', user.school_id);
-        const schoolTrialIds = (schoolTrials || []).map(t => t.id);
-        const { data: trialResults } = schoolTrialIds.length > 0
-          ? await supabase.from('trial_results').select('*').ilike('activity_name', `%${matchName}%`).in('trial_id', schoolTrialIds)
-          : { data: [] };
-
-        const studentsByHouse = {};
-        (potential || []).forEach(student => {
-          if (absentIds.includes(student.id)) return;
-          const house = student.house || 'Unassigned';
-          if (!studentsByHouse[house]) studentsByHouse[house] = [];
-          let best = null;
-          if (trialResults && trialResults.length > 0) {
-            const st = trialResults.filter(t => t.student_id === student.id);
-            if (st.length > 0) best = activity.type === 'track' ? Math.min(...st.map(t => t.result_value)) : Math.max(...st.map(t => t.result_value));
-          }
-          studentsByHouse[house].push({ ...student, best_trial_score: best });
-        });
-
-        const limits = activity.participantsPerHouse || 2;
-        let finalRoster = [];
-        Object.keys(studentsByHouse).forEach(house => {
-          let hs = studentsByHouse[house];
-          hs.sort((a, b) => {
-            if (a.best_trial_score === null && b.best_trial_score === null) return 0;
-            if (a.best_trial_score === null) return 1;
-            if (b.best_trial_score === null) return -1;
-            return activity.type === 'track' ? a.best_trial_score - b.best_trial_score : b.best_trial_score - a.best_trial_score;
-          });
-          finalRoster = [...finalRoster, ...hs.slice(0, limits)];
-        });
+        // Same selection as the printed Athletes List. Sprints: everyone in their printed heat (an absent
+        // runner just drops out, heats don't shift). Other events: the selected athletes, with absentees
+        // removed before ranking so the house reserve moves up into their place.
+        const sel = await loadSelectionData(user.school_id, '*');
+        const selEa = sel.eventActivities.find(e => e.id === activity.id);
+        const absentSet = new Set(absentIds);
+        const isTrackAct = isTrackEaOf(selEa);
+        const pool = isTrackAct ? sel.students : sel.students.filter(s => !absentSet.has(s.id));
+        const entries = selEa ? (computeSelections(sel.eventActivities, pool, sel.results, [selEa])[selEa.id] || []) : [];
+        const finalRoster = entries
+          .filter(e => (isTrackAct ? e.heat != null : e.selected) && !absentSet.has(e.student_id))
+          .map(e => ({ ...e.student, best_trial_score: parseFloat(e.result_value), selection_heat: isTrackAct ? e.heat : null }));
         setStudentRoster(finalRoster);
 
         const { data: existing } = await supabase.from('event_results').select('*').eq('event_activity_id', activity.id);
@@ -4798,6 +4748,12 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
 
   useEffect(() => {
     if (heatSize === 'All') return;
+    if (heatSize === 'planned') {
+      const planned = {};
+      studentRoster.forEach(s => { planned[s.id] = s.selection_heat || 1; });
+      setManualHeats(planned);
+      return;
+    }
     const size = parseInt(heatSize, 10);
     const sorted = [...studentRoster].sort((a, b) => {
       const vA = (a[sortConfig.key]||'').toString().toLowerCase();
@@ -4966,22 +4922,26 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
         showToast(`Saved ${rows.length} placing results!`);
       } else {
         const isTrack = activity.type === 'track';
+        const lowerIsBetter = isTrack || activity.type === 'long_distance' || activity.higherIsBetter === false;
+        // Sprint results remember their heat so house points can score the championship heat separately
+        const heatFields = sid => isTrack ? { heat: heatSize !== 'All' ? (manualHeats[sid] || 1) : null } : {};
         let recordBrokenBy = null, newRecordValue = null;
 
         const rows = withScores.map(sid => {
           const score = parseFloat(scores[sid]);
           const oldRec = currentRecord ? parseFloat(currentRecord.record_value) : null;
+          const beats = (a, b) => lowerIsBetter ? a < b : a > b;
           const breaksRecord = oldRec === null
-            ? (newRecordValue === null || (isTrack ? score < newRecordValue : score > newRecordValue))
-            : ((isTrack ? score < oldRec : score > oldRec) && (newRecordValue === null || (isTrack ? score < newRecordValue : score > newRecordValue)));
+            ? (newRecordValue === null || beats(score, newRecordValue))
+            : (beats(score, oldRec) && (newRecordValue === null || beats(score, newRecordValue)));
 
           if (breaksRecord) { newRecordValue = score; recordBrokenBy = sid; }
-          return { event_activity_id: activity.id, student_id: sid, result_value: score, recorded_by: user.id, is_new_record: false };
+          return { event_activity_id: activity.id, student_id: sid, result_value: score, recorded_by: user.id, is_new_record: false, ...heatFields(sid) };
         });
 
         // Append position-only entries (encoded as 9000 + placing so they rank below all timed runners)
         positionRows.forEach(({ id, value }) => {
-          rows.push({ event_activity_id: activity.id, student_id: id, result_value: value, recorded_by: user.id, is_new_record: false });
+          rows.push({ event_activity_id: activity.id, student_id: id, result_value: value, recorded_by: user.id, is_new_record: false, ...heatFields(id) });
         });
 
         // FIX: Set the record flag exactly once (removed the duplicate block that was below the upsert)
@@ -5382,7 +5342,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
           {/* Heat toggle */}
           <div className={`flex items-center gap-1 rounded-xl border transition-colors ${heatsEnabled ? 'bg-sky-50 dark:bg-sky-900/30 border-sky-200 dark:border-sky-700' : 'bg-slate-100 dark:bg-slate-700 border-slate-200 dark:border-slate-600'}`}>
             <button
-              onClick={() => changeHeatSize(heatsEnabled ? 'All' : '4')}
+              onClick={() => changeHeatSize(heatsEnabled ? 'All' : (studentRoster.some(s => s.selection_heat) ? 'planned' : '4'))}
               className={`flex items-center gap-1.5 px-3 py-2 rounded-l-xl text-sm font-semibold transition-colors ${heatsEnabled ? 'text-sky-700 dark:text-sky-300' : 'text-slate-500 dark:text-slate-400'}`}
               title={heatsEnabled ? 'Disable heats' : 'Split into heats'}
             >
@@ -5393,6 +5353,12 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
             </button>
             {heatsEnabled && (
               <div className="flex items-center border-l border-sky-200 dark:border-sky-700 px-2">
+                {studentRoster.some(s => s.selection_heat) && (
+                  <button onClick={() => changeHeatSize('planned')} title="Heats as printed on the Athletes List"
+                    className={`px-2 h-7 rounded-lg text-xs font-bold transition-colors ${heatSize === 'planned' ? 'bg-sky-500 text-white' : 'text-sky-600 dark:text-sky-400 hover:bg-sky-100 dark:hover:bg-sky-800'}`}>
+                    Planned
+                  </button>
+                )}
                 {['4','6','8','10','12'].map(n => (
                   <button key={n} onClick={() => changeHeatSize(n)}
                     className={`w-7 h-7 rounded-lg text-xs font-bold transition-colors ${heatSize === n ? 'bg-sky-500 text-white' : 'text-sky-600 dark:text-sky-400 hover:bg-sky-100 dark:hover:bg-sky-800'}`}>
