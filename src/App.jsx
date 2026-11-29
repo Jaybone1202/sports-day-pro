@@ -5268,15 +5268,16 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
     setAttempts(updated);
     clearDraft();
     try {
+      // activity_attempts has no unique key on (activity, student, attempt) to upsert against,
+      // so replace the attempt: remove whatever is stored for it, then insert the new value
+      const { error: delErr } = await supabase.from('activity_attempts').delete()
+        .eq('activity_id', activity.id).eq('student_id', sid).eq('attempt_number', n);
+      if (delErr) throw delErr;
       if (next) {
-        const { error } = await supabase.from('activity_attempts').upsert({
+        const { error } = await supabase.from('activity_attempts').insert({
           school_id: user.school_id, activity_id: activity.id, student_id: sid, attempt_number: n,
           value: next.value, is_foul: next.isFoul, attempt_type: 'normal', tiebreak_round: null, recorded_by: user.id,
-        }, { onConflict: 'activity_id,student_id,attempt_number' });
-        if (error) throw error;
-      } else {
-        const { error } = await supabase.from('activity_attempts').delete()
-          .eq('activity_id', activity.id).eq('student_id', sid).eq('attempt_number', n);
+        });
         if (error) throw error;
       }
       const best = bestFrom(updated, sid);
