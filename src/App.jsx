@@ -36,8 +36,10 @@ const fetchAllTrialResults = (trialIds, columns) =>
 const stripActName = n => n ? n.replace(/^(u\d+|under\s*\d+)\s+/i, '').replace(/^(boys|girls|male|female|open)\s+/i, '').replace(/\s*-\s*(boys|girls|male|female)\s*$/i, '').trim().toLowerCase() : '';
 // Tied results rank alphabetically by surname, then first name
 const byName = (a, b) => (a?.last_name || '').localeCompare(b?.last_name || '') || (a?.first_name || '').localeCompare(b?.first_name || '');
+// Sports day entry lists are grouped by house so staff can find athletes quickly
+const byHouseThenName = (a, b) => (a?.house || '').localeCompare(b?.house || '') || byName(a, b);
 // Strips "(Open)" so "U14 (Open)" compares equal to a student's "U14"
-const normAg = ag => (ag || '').replace(/\s*\([^)]*\)\s*$/g, '').trim().toLowerCase();
+const normAg =ag => (ag || '').replace(/\s*\([^)]*\)\s*$/g, '').trim().toLowerCase();
 const isRelayEaOf = ea => ea?.activity_type === 'relay' || /relay/i.test(ea?.name || '');
 const isTrackEaOf = ea => !isRelayEaOf(ea) && (ea?.activity_type === 'track' || (!ea?.activity_type && ea?.unit === 'seconds'));
 const SPRINT_HEAT_GROUP = 3; // runners per house per sprint heat
@@ -4481,7 +4483,9 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
   const [isLoading, setIsLoading]           = useState(true);
   const [isRefreshingRoster, setIsRefreshingRoster] = useState(false);
   const [isSaving, setIsSaving]             = useState(false);
-  const [sortConfig, setSortConfig]         = useState({ key: 'last_name', direction: 'asc', secondaryKey: null });
+  const [sortConfig, setSortConfig]         = useState(isTrial
+    ? { key: 'last_name', direction: 'asc', secondaryKey: null }
+    : { key: 'house', direction: 'asc', secondaryKey: 'last_name' });
   const [modalConfig, setModalConfig]       = useState({ isOpen: false, type: null, payload: null });
   const [eventAbsentees, setEventAbsentees] = useState([]);
   // Times that were generated from a position change rather than typed (never set records)
@@ -5384,7 +5388,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
     const nextHeight = hjHeights.length ? (parseFloat(hjHeights[hjHeights.length - 1]) + 0.05).toFixed(2) : null;
     const cur = sid => (hjMarks[sid] || {})[hjActive] || '';
     const stillToJump = sid => { const c = cur(sid); return !stats[sid].out && c !== '-' && !c.endsWith('o') && c.length < 3; };
-    const ordered = [...studentRoster].sort((a, b) => Number(stillToJump(b.id)) - Number(stillToJump(a.id)));
+    const ordered = [...studentRoster].sort((a, b) => (Number(stillToJump(b.id)) - Number(stillToJump(a.id))) || byHouseThenName(a, b));
     const markBoxes = sid => {
       const c = cur(sid);
       if (c === '-') return <span className="text-xs font-bold text-slate-400 px-2">Passed</span>;
@@ -5547,7 +5551,8 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
       .sort((a, b) => attHigherIsBetter ? bests[b.id] - bests[a.id] : bests[a.id] - bests[b.id]);
     const rankMap = {};
     scored.forEach((s, i) => { const p = scored[i - 1]; rankMap[s.id] = p && bests[p.id] === bests[s.id] ? rankMap[p.id] : i + 1; });
-    const focusCell = (n, idx) => { const s = studentRoster[idx]; if (s) document.getElementById(`att-${n}-${s.id}`)?.focus(); };
+    const rows = [...studentRoster].sort(byHouseThenName);
+    const focusCell = (n, idx) => { const s = rows[idx]; if (s) document.getElementById(`att-${n}-${s.id}`)?.focus(); };
 
     return (
       <div className="space-y-3 relative">
@@ -5589,8 +5594,16 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-700">
-                  {studentRoster.map((student, idx) => (
-                    <tr key={student.id} className="hover:bg-slate-50 dark:hover:bg-slate-700/30">
+                  {rows.map((student, idx) => (
+                    <React.Fragment key={student.id}>
+                    {(idx === 0 || rows[idx - 1].house !== student.house) && (
+                      <tr className="bg-slate-100/80 dark:bg-slate-700/40">
+                        <td colSpan={max + 5} className="px-3 py-1 font-bold text-slate-700 dark:text-slate-300 text-xs uppercase tracking-wider">
+                          <span className={`inline-block w-2 h-2 rounded-full mr-2 ${getHouseColor(student.house, houseColors)}`}/>{student.house || 'Unassigned'}
+                        </td>
+                      </tr>
+                    )}
+                    <tr className="hover:bg-slate-50 dark:hover:bg-slate-700/30">
                       <td className="px-3 py-1.5 text-center font-bold text-sky-600 dark:text-sky-400">{rankMap[student.id] ?? ''}</td>
                       <td className="px-3 py-1.5">
                         <p className="font-semibold text-slate-900 dark:text-white whitespace-nowrap">{student.last_name}, {student.first_name}</p>
@@ -5616,7 +5629,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                                 if (e.key === 'Enter' || e.key === 'ArrowDown') {
                                   e.preventDefault();
                                   // Moving focus saves via onBlur; on the last row just leave the box
-                                  if (idx + 1 < studentRoster.length) focusCell(n, idx + 1); else e.currentTarget.blur();
+                                  if (idx + 1 < rows.length) focusCell(n, idx + 1); else e.currentTarget.blur();
                                 }
                                 else if (e.key === 'ArrowUp') { e.preventDefault(); focusCell(n, idx - 1); }
                               }}
@@ -5627,6 +5640,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                       <td className="px-3 py-1.5 text-center font-mono font-bold text-emerald-600 dark:text-emerald-400">{bests[student.id] ?? <span className="text-slate-300 font-normal">—</span>}</td>
                       <td className="px-2 py-1.5 text-center">{kickButton(student.id)}</td>
                     </tr>
+                    </React.Fragment>
                   ))}
                 </tbody>
               </table>
