@@ -4838,7 +4838,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
       setEventAbsentees(prev => [...prev, { id: studentId, status }]);
       showToast(`Marked as ${status}.`);
       fetchRoster(true);
-    } catch (e) { showToast("Database error. Ensure 'event_absences' table exists.", 'error'); }
+    } catch (e) { console.error('Mark absent failed:', e); showToast(`Couldn't mark as ${status}: ${e?.message || 'database error'}`, 'error'); }
   };
 
   const executeUndoKick = async (studentId) => {
@@ -4848,7 +4848,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
       setEventAbsentees(prev => prev.filter(a => a.id !== studentId));
       showToast('Student restored to roster.');
       fetchRoster(true);
-    } catch (e) { showToast('Failed to restore student.', 'error'); }
+    } catch (e) { console.error('Restore failed:', e); showToast(`Couldn't restore student: ${e?.message || 'database error'}`, 'error'); }
   };
 
   const handleManualRecordUpdate = async () => {
