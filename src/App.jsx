@@ -2386,13 +2386,6 @@ const StudentDirectoryModule = ({ user, showToast, onNavigateToImport }) => {
             <p className="text-sm text-slate-500 dark:text-slate-400 mb-3">
               Creates a login account. A temporary password will be shown — share it with the staff member directly.
             </p>
-            {/* TODO before launch: remove this banner once upgraded to Supabase Pro — Pro enables email invites */}
-            {user.role === 'super_admin' && (
-              <div className="mb-4 p-3 bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-xl text-xs text-amber-800 dark:text-amber-300 flex gap-2">
-                <AlertCircle size={14} className="shrink-0 mt-0.5"/>
-                <span><strong>Free tier note:</strong> Disable "Enable email confirmations" in Supabase Dashboard → Authentication → Providers → Email, otherwise the staff member cannot log in until they click a confirmation email. Upgrade to Pro to enable proper email invites.</span>
-              </div>
-            )}
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
               <div>
                 <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1.5">First Name</label>
@@ -3736,10 +3729,8 @@ const StaffDashboardMenu = ({ user, showToast, houseColors, schoolRecords, onSel
 
   const refreshResultCounts = useCallback(async (activities) => {
     if (!activities || activities.length === 0) return;
-    const { data } = await supabase
-      .from('event_results')
-      .select('event_activity_id')
-      .in('event_activity_id', activities.map(a => a.id));
+    const { data } = await fetchAllRows('event_results', 'event_activity_id', ['event_activity_id', 'student_id'],
+      q => q.in('event_activity_id', activities.map(a => a.id)));
     const counts = {};
     (data || []).forEach(r => { counts[r.event_activity_id] = (counts[r.event_activity_id] || 0) + 1; });
     setResultCounts(counts);
@@ -3759,6 +3750,10 @@ const StaffDashboardMenu = ({ user, showToast, houseColors, schoolRecords, onSel
           const assignedIds = new Set((assignData || []).map(a => a.event_activity_id));
           visible = visible.filter(a => assignedIds.has(a.id));
         }
+        const ageNum = ag => parseInt((ag || '').match(/\d+/)?.[0] || '999', 10);
+        const genderOrder = g => /^(boys|male)/i.test(g || '') ? 0 : /^(girls|female)/i.test(g || '') ? 1 : 2;
+        visible = [...visible].sort((a, b) =>
+          ageNum(a.age_group) - ageNum(b.age_group) || genderOrder(a.gender) - genderOrder(b.gender) || (a.name || '').localeCompare(b.name || ''));
         setAssignedActivities(visible);
         await refreshResultCounts(visible);
       } catch (e) { console.error(e); showToast('Failed to load activities', 'error'); } finally { setIsLoading(false); }
