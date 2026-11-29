@@ -4599,12 +4599,9 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
 
   // Multi-attempt state (only used when activity.attemptsEnabled)
   const [attempts, setAttempts]             = useState({});
-  const [currentAttemptNum, setCurrentAttemptNum] = useState(1);
-  const [activeStudentId, setActiveStudentId] = useState(null);
-  const [attemptInput, setAttemptInput]     = useState('');
-  const [isTiebreak, setIsTiebreak]         = useState(false);
-  const [tiebreakRound, setTiebreakRound]   = useState(1);
-  const [tieStudents, setTieStudents]       = useState([]);
+  // Field attempts: text being typed in an attempt cell, and cells whose save failed
+  const [attDrafts, setAttDrafts]           = useState({});
+  const [attFailed, setAttFailed]           = useState(new Set());
 
   useEffect(() => {
     if (isTrial) { setCurrentRecord(null); return; }
@@ -5234,89 +5231,75 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
   };
 
   // --- MULTI-ATTEMPT HELPERS ---
-  const getBestAttempt = (studentId) => {
-    const higherIsBetter = activity.higherIsBetter ?? true;
-    const normalKeys = Array.from({ length: activity.maxAttempts || 3 }, (_, i) => `${i + 1}_${studentId}`);
-    const values = normalKeys.map(k => attempts[k]).filter(a => a && !a.isFoul && a.value !== null && a.value !== undefined).map(a => parseFloat(a.value));
+  // Field events with attempts (long jump, shotput): one row per athlete, attempts side by side.
+  // Each attempt saves when the cell is left; "F" or "X" records a foul.
+  const attHigherIsBetter = activity.higherIsBetter ?? true;
+  const attKey = (n, sid) => `${n}_${sid}`;
+  const bestFrom = (atts, sid) => {
+    const values = Array.from({ length: activity.maxAttempts || 3 }, (_, i) => atts[attKey(i + 1, sid)])
+      .filter(a => a && !a.isFoul && a.value != null).map(a => parseFloat(a.value));
     if (values.length === 0) return null;
-    return higherIsBetter ? Math.max(...values) : Math.min(...values);
+    return attHigherIsBetter ? Math.max(...values) : Math.min(...values);
   };
+  const attText = a => a ? (a.isFoul ? 'F' : String(a.value)) : '';
 
-  const getTiebreakBest = (studentId) => {
-    const higherIsBetter = activity.higherIsBetter ?? true;
-    const tbKeys = Object.keys(attempts).filter(k => k.startsWith('tb_') && k.endsWith(`_${studentId}`));
-    const values = tbKeys.map(k => attempts[k]).filter(a => a && !a.isFoul && a.value !== null).map(a => parseFloat(a.value));
-    if (values.length === 0) return null;
-    return higherIsBetter ? Math.max(...values) : Math.min(...values);
-  };
-
-  const getAttemptsDone = (studentId) => {
-    return Array.from({ length: currentAttemptNum }, (_, i) => `${i + 1}_${studentId}`).filter(k => attempts[k] !== undefined).length;
-  };
-
-  const handleSaveAttempt = async (isFoul = false) => {
-    if (!activeStudentId) return;
-    const val = isFoul ? null : parseFloat(attemptInput);
-    if (!isFoul && (isNaN(val) || attemptInput.trim() === '')) return;
-    const key = isTiebreak ? `tb_${tiebreakRound}_${activeStudentId}` : `${currentAttemptNum}_${activeStudentId}`;
-    const newAttempt = { value: isFoul ? null : val, isFoul, attemptNumber: isTiebreak ? null : currentAttemptNum, attemptType: isTiebreak ? 'tiebreak' : 'normal', tiebreakRound: isTiebreak ? tiebreakRound : null };
-    setAttempts(prev => ({ ...prev, [key]: newAttempt }));
-    setAttemptInput('');
-    setActiveStudentId(null);
-    setIsDirty(true);
+  const commitAttempt = async (sid, n) => {
+    const key = attKey(n, sid);
+    if (attDrafts[key] === undefined) return;
+    const raw = attDrafts[key].trim();
+    const prev = attempts[key];
+    const clearDraft = () => setAttDrafts(d => { const { [key]: _, ...rest } = d; return rest; });
+    if (raw.toUpperCase() === attText(prev).toUpperCase()) { clearDraft(); return; }
+    let next = null;
+    if (/^[fx]$/i.test(raw)) {
+      next = { value: null, isFoul: true, attemptNumber: n, attemptType: 'normal', tiebreakRound: null };
+    } else if (raw !== '') {
+      const v = parseFloat(raw.replace(',', '.'));
+      if (!isFinite(v) || v <= 0 || v > 100) { showToast(`Enter a result in ${attUnit}, or F for a foul`, 'error'); return; }
+      next = { value: v, isFoul: false, attemptNumber: n, attemptType: 'normal', tiebreakRound: null };
+    }
+    const before = attempts;
+    const updated = { ...attempts };
+    if (next) updated[key] = next; else delete updated[key];
+    setAttempts(updated);
+    clearDraft();
     try {
-      await supabase.from('activity_attempts').upsert({
-        school_id: user.school_id, activity_id: activity.id, student_id: activeStudentId,
-        attempt_number: isTiebreak ? null : currentAttemptNum, value: isFoul ? null : val,
-        is_foul: isFoul, attempt_type: isTiebreak ? 'tiebreak' : 'normal',
-        tiebreak_round: isTiebreak ? tiebreakRound : null, recorded_by: user.id,
-      }, { onConflict: isTiebreak ? 'activity_id,student_id,attempt_type,tiebreak_round' : 'activity_id,student_id,attempt_number' });
-
-      if (!isTiebreak) {
-        const updatedBest = (() => {
-          const higherIsBetter = activity.higherIsBetter ?? true;
-          const allKeys = Array.from({ length: activity.maxAttempts || 3 }, (_, i) => `${i + 1}_${activeStudentId}`);
-          const allAttempts = { ...attempts, [key]: newAttempt };
-          const values = allKeys.map(k => allAttempts[k]).filter(a => a && !a.isFoul && a.value !== null).map(a => parseFloat(a.value));
-          if (values.length === 0) return null;
-          return higherIsBetter ? Math.max(...values) : Math.min(...values);
-        })();
-        if (updatedBest !== null) {
-          // is_new_record is left out so a record already earned isn't wiped by a later attempt
-          const { error: resErr } = await supabase.from('event_results').upsert({ event_activity_id: activity.id, student_id: activeStudentId, result_value: updatedBest, recorded_by: user.id }, { onConflict: 'event_activity_id,student_id' });
-          if (resErr) throw resErr;
-          setScores(prev => ({ ...prev, [activeStudentId]: updatedBest }));
-          await reconcileRecord(activeStudentId, updatedBest, (activity.higherIsBetter ?? true) === false);
-        }
+      if (next) {
+        const { error } = await supabase.from('activity_attempts').upsert({
+          school_id: user.school_id, activity_id: activity.id, student_id: sid, attempt_number: n,
+          value: next.value, is_foul: next.isFoul, attempt_type: 'normal', tiebreak_round: null, recorded_by: user.id,
+        }, { onConflict: 'activity_id,student_id,attempt_number' });
+        if (error) throw error;
+      } else {
+        const { error } = await supabase.from('activity_attempts').delete()
+          .eq('activity_id', activity.id).eq('student_id', sid).eq('attempt_number', n);
+        if (error) throw error;
       }
-    } catch (e) { showToast('Failed to save attempt', 'error'); }
-  };
-
-  const detectTies = () => {
-    if (!activity.tiebreakEnabled) return [];
-    const higherIsBetter = activity.higherIsBetter ?? true;
-    const bests = studentRoster.map(s => ({ id: s.id, best: getBestAttempt(s.id) })).filter(s => s.best !== null);
-    if (bests.length === 0) return [];
-    const sorted = [...bests].sort((a, b) => higherIsBetter ? b.best - a.best : a.best - b.best);
-    const topScore = sorted[0].best;
-    return sorted.filter(s => s.best === topScore).map(s => s.id);
-  };
-
-  const handleStartTiebreak = () => {
-    const tied = detectTies();
-    if (tied.length <= 1) return;
-    setTieStudents(tied);
-    setIsTiebreak(true);
-    setTiebreakRound(prev => prev + 1);
-    showToast(`Jump-off round ${tiebreakRound} started for ${tied.length} students`);
-  };
-
-  const allAttemptsComplete = () => {
-    const max = activity.maxAttempts || 3;
-    return studentRoster.every(s => {
-      const done = Array.from({ length: max }, (_, i) => `${i + 1}_${s.id}`).filter(k => attempts[k] !== undefined).length;
-      return done >= max;
-    });
+      const best = bestFrom(updated, sid);
+      if (best != null) {
+        // is_new_record is left out so a record already earned isn't wiped by a later attempt
+        const { error } = await supabase.from('event_results').upsert(
+          { event_activity_id: activity.id, student_id: sid, result_value: best, recorded_by: user.id },
+          { onConflict: 'event_activity_id,student_id' });
+        if (error) throw error;
+        setScores(p => ({ ...p, [sid]: best }));
+        await reconcileRecord(sid, best, !attHigherIsBetter);
+      } else {
+        // Only fouls (or nothing) left: the athlete has no valid result
+        await reconcileRecord(sid, null, !attHigherIsBetter);
+        const { error } = await supabase.from('event_results').delete().eq('event_activity_id', activity.id).eq('student_id', sid);
+        if (error) throw error;
+        setScores(p => { const { [sid]: _, ...rest } = p; return rest; });
+      }
+      setAttFailed(f => { if (!f.has(key)) return f; const s = new Set(f); s.delete(key); return s; });
+      setLastSavedTime(new Date());
+    } catch (e) {
+      console.error('Attempt save failed:', e);
+      setAttempts(before);
+      setAttDrafts(d => ({ ...d, [key]: raw }));
+      setAttFailed(f => new Set(f).add(key));
+      showToast(`Not saved: ${e?.message || 'connection problem'} — click the red box and press Enter to retry`, 'error');
+    }
   };
   // --- END MULTI-ATTEMPT HELPERS ---
 
@@ -5559,147 +5542,98 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
   // --- MULTI-ATTEMPT UI ---
   if (!isTrial && activity.attemptsEnabled) {
     const max = activity.maxAttempts || 3;
-    const higherIsBetter = activity.higherIsBetter ?? true;
-    const tiedIds = detectTies();
-    const allDone = allAttemptsComplete();
-    const tieDetected = allDone && tiedIds.length > 1 && activity.tiebreakEnabled;
-    const visibleRoster = isTiebreak ? studentRoster.filter(s => tieStudents.includes(s.id)) : studentRoster;
+    const bests = Object.fromEntries(studentRoster.map(s => [s.id, bestFrom(attempts, s.id)]));
+    const scored = studentRoster.filter(s => bests[s.id] != null)
+      .sort((a, b) => attHigherIsBetter ? bests[b.id] - bests[a.id] : bests[a.id] - bests[b.id]);
+    const rankMap = {};
+    scored.forEach((s, i) => { const p = scored[i - 1]; rankMap[s.id] = p && bests[p.id] === bests[s.id] ? rankMap[p.id] : i + 1; });
+    const focusCell = (n, idx) => { const s = studentRoster[idx]; if (s) document.getElementById(`att-${n}-${s.id}`)?.focus(); };
 
     return (
-      <div className="space-y-4 relative">
-        <ConfirmModal isOpen={showUnsavedWarning} title="Unsaved Scores" message="You have scores that haven't been saved yet. Leave anyway?" confirmText="Leave" onConfirm={confirmClose} onCancel={() => setShowUnsavedWarning(false)}/>
-        <ConfirmModal isOpen={showUnsavedHeatModal} title="Unsaved Scores" message="You have unsaved scores for this heat. Switch heat without saving?" confirmText="Switch anyway" onConfirm={() => { setShowUnsavedHeatModal(false); setActiveHeat(pendingHeat); setScores({}); setIsDirty(false); setPendingHeat(null); }} onCancel={() => { setShowUnsavedHeatModal(false); setPendingHeat(null); }}/>
+      <div className="space-y-3 relative">
         {kickModal}
-
-        {/* Header */}
-        <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-700 pb-4">
+        <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-700 pb-3 gap-3 flex-wrap">
           <div className="flex items-center gap-3">
             <Button onClick={handleClose} variant="secondary" className="!px-3 !py-2"><ArrowLeft size={18}/></Button>
             <div>
               <h2 className="text-xl font-bold text-slate-900 dark:text-white">{activity.name}</h2>
-              <p className="text-sm text-slate-500 dark:text-slate-400">{activity.ageGroup} {activity.gender} · {activity.type.toUpperCase()} · {attUnit}
+              <p className="text-sm text-slate-500 dark:text-slate-400">{activity.ageGroup} {activity.gender} · best of {max} · {attUnit}
                 {currentRecord && <span className="ml-2 text-amber-600 dark:text-amber-400">Record {currentRecord.record_value}{attUnit} ({currentRecord.record_holder})</span>}
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-2">
-            {isTiebreak ? (
-              <span className="px-3 py-1.5 rounded-lg bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 text-sm font-bold">Jump-off round {tiebreakRound}</span>
-            ) : (
-              <span className="px-3 py-1.5 rounded-lg bg-sky-100 dark:bg-sky-900/30 text-sky-700 dark:text-sky-300 text-sm font-bold">Attempt {currentAttemptNum} of {max}</span>
-            )}
+          <div className="flex items-center gap-3">
+            <span className="text-xs text-slate-400 hidden sm:inline">Type a distance or <b>F</b> for a foul · Enter moves down</span>
+            {isLocked && <span className="text-xs text-amber-600 dark:text-amber-400 flex items-center gap-1"><Lock size={11}/> Event locked by organiser</span>}
+            {lastSavedTime && attFailed.size === 0 && <span className="text-xs text-emerald-600 dark:text-emerald-400 flex items-center gap-1"><CheckCircle2 size={11}/> Saved {lastSavedTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>}
+            {attFailed.size > 0 && <span className="text-xs font-bold text-red-600 flex items-center gap-1"><AlertTriangle size={12}/> {attFailed.size} not saved</span>}
           </div>
         </div>
 
-        {/* Tie detected banner */}
-        {tieDetected && !isTiebreak && (
-          <div className="flex items-start gap-3 p-4 bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-700 rounded-xl">
-            <AlertCircle size={20} className="text-amber-600 flex-shrink-0 mt-0.5"/>
-            <div className="flex-1">
-              <p className="text-sm font-bold text-amber-800 dark:text-amber-200">Tie detected — 1st place</p>
-              <p className="text-sm text-amber-700 dark:text-amber-300 mt-0.5">{tiedIds.map(id => { const s = studentRoster.find(st => st.id === id); return s ? `${s.first_name} ${s.last_name}` : ''; }).join(' and ')} both {higherIsBetter ? 'jumped' : 'ran'} {getBestAttempt(tiedIds[0])}{attUnit}.</p>
-            </div>
-            <div className="flex gap-2 flex-shrink-0">
-              <button onClick={handleStartTiebreak} className="px-3 py-1.5 rounded-lg bg-amber-500 text-white text-sm font-semibold hover:bg-amber-600 transition-colors">Start jump-off</button>
-              <button onClick={() => setTieStudents([])} className="px-3 py-1.5 rounded-lg border border-amber-300 dark:border-amber-600 text-amber-700 dark:text-amber-300 text-sm font-medium hover:bg-amber-100 dark:hover:bg-amber-900/30 transition-colors">Share placing</button>
-            </div>
-          </div>
-        )}
-
         {isLoading ? (
           <div className="text-center py-12"><Loader2 className="animate-spin mx-auto text-slate-400" size={28}/></div>
+        ) : studentRoster.length === 0 ? (
+          <p className="text-center py-12 text-slate-500 text-sm">No students qualify.</p>
         ) : (
-          <div className="space-y-2">
-            {visibleRoster.map(student => {
-              const best = getBestAttempt(student.id);
-              const tbBest = getTiebreakBest(student.id);
-              const isActive = activeStudentId === student.id;
-              const thisAttemptKey = isTiebreak ? `tb_${tiebreakRound}_${student.id}` : `${currentAttemptNum}_${student.id}`;
-              const thisAttemptDone = attempts[thisAttemptKey] !== undefined;
-              const attemptsDone = getAttemptsDone(student.id);
-
-              return (
-                <div key={student.id} className={`rounded-xl border transition-all duration-150 ${isActive ? 'border-sky-400 bg-sky-50/80 dark:bg-sky-900/20' : thisAttemptDone ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/60 dark:bg-emerald-900/10' : 'border-white/80 dark:border-slate-700 bg-white/60 dark:bg-slate-800/60 backdrop-blur-md'}`}>
-                  <div className="flex items-center gap-3 p-3">
-                    <div className="w-9 h-9 rounded-full bg-sky-100 dark:bg-sky-900/40 flex items-center justify-center text-sky-700 dark:text-sky-300 text-sm font-bold flex-shrink-0">
-                      {(student.first_name||'?')[0]}{(student.last_name||'?')[0]}
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <p className="text-sm font-semibold text-slate-800 dark:text-slate-100 truncate">{student.first_name} {student.last_name}</p>
-                      <div className="flex items-center gap-2 mt-0.5 flex-wrap">
-                        <span className="text-xs text-slate-400">{student.house}</span>
-                        {best !== null && <span className="text-xs font-bold text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-900/30 px-1.5 py-0.5 rounded">Best: {best}{attUnit}</span>}
-                        {tbBest !== null && <span className="text-xs font-bold text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-900/30 px-1.5 py-0.5 rounded">JO: {tbBest}{attUnit}</span>}
-                        <span className="text-xs text-slate-400">{Array.from({ length: max }, (_, i) => { const k = `${i+1}_${student.id}`; const a = attempts[k]; return a ? (a.isFoul ? 'F' : `${a.value}`) : '—'; }).join(' · ')}</span>
-                      </div>
-                    </div>
-                    {!isActive && !isLocked && (
-                      <button onClick={() => { setActiveStudentId(student.id); setAttemptInput(''); }}
-                        className={`px-3 py-1.5 rounded-lg text-sm font-medium border transition-colors ${thisAttemptDone ? 'border-slate-200 dark:border-slate-600 text-slate-400 dark:text-slate-500 bg-white dark:bg-slate-800' : 'border-sky-300 dark:border-sky-700 text-sky-600 dark:text-sky-400 bg-white dark:bg-slate-800 hover:bg-sky-50 dark:hover:bg-sky-900/30'}`}>
-                        {thisAttemptDone ? 'Edit' : 'Enter'}
-                      </button>
-                    )}
-                    {!isTiebreak && kickButton(student.id)}
-                  </div>
-                  {isActive && (
-                    <div className="px-3 pb-3 flex items-center gap-2 border-t border-sky-200 dark:border-sky-800 pt-2 mt-0">
-                      <input
-                        autoFocus
-                        type="number" step="0.01"
-                        value={attemptInput}
-                        onChange={e => setAttemptInput(e.target.value)}
-                        onKeyDown={e => e.key === 'Enter' && handleSaveAttempt(false)}
-                        placeholder={`Result in ${attUnit}`}
-                        className="flex-1 px-3 py-2 border border-sky-300 dark:border-sky-700 rounded-lg outline-none bg-white dark:bg-slate-700 text-slate-900 dark:text-white text-sm focus:ring-2 focus:ring-sky-400"
-                      />
-                      <button onClick={() => handleSaveAttempt(false)} className="px-4 py-2 bg-sky-500 hover:bg-sky-600 text-white rounded-lg text-sm font-semibold transition-colors">Save</button>
-                      <button onClick={() => handleSaveAttempt(true)} className="px-3 py-2 border border-red-200 dark:border-red-700 text-red-500 dark:text-red-400 rounded-lg text-sm font-medium hover:bg-red-50 dark:hover:bg-red-900/20 transition-colors">Foul</button>
-                      <button onClick={() => { setActiveStudentId(null); setAttemptInput(''); }} className="p-2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300"><X size={16}/></button>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
-
-        {/* Round navigation */}
-        {!isTiebreak && (
-          <div className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-slate-700">
-            <button onClick={() => setCurrentAttemptNum(n => Math.max(1, n - 1))} disabled={currentAttemptNum <= 1}
-              className="flex items-center gap-1 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 text-sm font-medium hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-40 transition-colors">
-              <ChevronLeft size={16}/> Previous
-            </button>
-            <div className="flex gap-1.5">
-              {Array.from({ length: max }, (_, i) => (
-                <button key={i} onClick={() => setCurrentAttemptNum(i + 1)}
-                  className={`w-8 h-8 rounded-full text-sm font-bold transition-colors ${currentAttemptNum === i + 1 ? 'bg-sky-500 text-white' : 'border border-slate-200 dark:border-slate-600 text-slate-500 dark:text-slate-400 hover:border-sky-400 hover:text-sky-600'}`}>
-                  {i + 1}
-                </button>
-              ))}
+          <Card className="!p-0 overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm text-left">
+                <thead className="bg-slate-100 dark:bg-slate-700/60 text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-600">
+                  <tr>
+                    <th className="px-3 py-2 font-semibold w-10 text-center">#</th>
+                    <th className="px-3 py-2 font-semibold">Athlete</th>
+                    <th className="px-3 py-2 font-semibold text-center text-xs text-slate-400">Trial</th>
+                    {Array.from({ length: max }, (_, i) => <th key={i} className="px-2 py-2 font-semibold text-center w-24">Attempt {i + 1}</th>)}
+                    <th className="px-3 py-2 font-semibold text-center w-20 text-emerald-600 dark:text-emerald-400">Best</th>
+                    <th className="px-2 py-2 w-10"></th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-700">
+                  {studentRoster.map((student, idx) => (
+                    <tr key={student.id} className="hover:bg-slate-50 dark:hover:bg-slate-700/30">
+                      <td className="px-3 py-1.5 text-center font-bold text-sky-600 dark:text-sky-400">{rankMap[student.id] ?? ''}</td>
+                      <td className="px-3 py-1.5">
+                        <p className="font-semibold text-slate-900 dark:text-white whitespace-nowrap">{student.last_name}, {student.first_name}</p>
+                        <p className="text-xs text-slate-400 flex items-center gap-1.5 whitespace-nowrap">
+                          <span className={`inline-block w-2 h-2 rounded-full ${getHouseColor(student.house, houseColors)}`}/>{student.house} · {student.class}
+                        </p>
+                      </td>
+                      <td className="px-3 py-1.5 text-center font-mono text-xs text-slate-400">{student.best_trial_score ?? '—'}</td>
+                      {Array.from({ length: max }, (_, i) => {
+                        const n = i + 1;
+                        const key = attKey(n, student.id);
+                        const a = attempts[key];
+                        const shown = attDrafts[key] ?? attText(a);
+                        const isBest = a && !a.isFoul && bests[student.id] != null && parseFloat(a.value) === bests[student.id];
+                        const failed = attFailed.has(key);
+                        return (
+                          <td key={n} className="px-2 py-1.5 text-center">
+                            <input id={`att-${n}-${student.id}`} type="text" inputMode="decimal" autoComplete="off" disabled={isLocked}
+                              value={shown} placeholder="—"
+                              onChange={e => setAttDrafts(d => ({ ...d, [key]: e.target.value }))}
+                              onBlur={() => commitAttempt(student.id, n)}
+                              onKeyDown={e => {
+                                if (e.key === 'Enter' || e.key === 'ArrowDown') {
+                                  e.preventDefault();
+                                  // Moving focus saves via onBlur; on the last row just leave the box
+                                  if (idx + 1 < studentRoster.length) focusCell(n, idx + 1); else e.currentTarget.blur();
+                                }
+                                else if (e.key === 'ArrowUp') { e.preventDefault(); focusCell(n, idx - 1); }
+                              }}
+                              className={`w-20 px-2 py-1.5 border rounded-lg text-center font-mono text-sm outline-none focus:ring-2 focus:ring-sky-400 ${failed ? 'border-red-400 bg-red-50 text-red-700' : a?.isFoul ? 'border-red-200 bg-red-50 text-red-500 font-bold dark:bg-red-900/20 dark:border-red-800' : isBest ? 'border-emerald-400 bg-emerald-50 text-emerald-700 font-bold dark:bg-emerald-900/20 dark:text-emerald-300' : 'border-slate-200 bg-slate-50 dark:bg-slate-700 dark:text-white dark:border-slate-600'}`}/>
+                          </td>
+                        );
+                      })}
+                      <td className="px-3 py-1.5 text-center font-mono font-bold text-emerald-600 dark:text-emerald-400">{bests[student.id] ?? <span className="text-slate-300 font-normal">—</span>}</td>
+                      <td className="px-2 py-1.5 text-center">{kickButton(student.id)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
-            {currentAttemptNum < max ? (
-              <button onClick={() => setCurrentAttemptNum(n => Math.min(max, n + 1))}
-                className="flex items-center gap-1 px-3 py-2 rounded-lg bg-sky-500 text-white text-sm font-semibold hover:bg-sky-600 transition-colors">
-                Next attempt <ChevronRight size={16}/>
-              </button>
-            ) : (
-              <button onClick={() => { if (tieDetected) handleStartTiebreak(); }} disabled={!tieDetected}
-                className={`px-3 py-2 rounded-lg text-sm font-semibold transition-colors ${tieDetected ? 'bg-amber-500 hover:bg-amber-600 text-white' : 'border border-slate-200 dark:border-slate-700 text-slate-400 dark:text-slate-500 cursor-default'}`}>
-                {tieDetected ? 'Start jump-off' : 'All done'}
-              </button>
-            )}
-          </div>
+            {excludedBar}
+          </Card>
         )}
-        {isTiebreak && (
-          <div className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-slate-700">
-            <button onClick={() => { setIsTiebreak(false); setTieStudents([]); }} className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 text-sm font-medium hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors">Back to main results</button>
-            <button onClick={handleStartTiebreak} className="flex items-center gap-1 px-3 py-2 rounded-lg bg-amber-500 text-white text-sm font-semibold hover:bg-amber-600 transition-colors">
-              Next jump-off round <ChevronRight size={16}/>
-            </button>
-          </div>
-        )}
-        {excludedBar}
       </div>
     );
   }
