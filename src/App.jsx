@@ -4603,6 +4603,9 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
     );
     setCurrentRecord(matched || null);
   }, [schoolRecords, activity, isTrial]);
+  // Mirrors currentRecord so several record checks within one save see each other's changes immediately
+  const recordRef = React.useRef(null);
+  useEffect(() => { recordRef.current = currentRecord; }, [currentRecord]);
 
   const fetchRoster = useCallback(async (isRefresh = false) => {
     if (isRefresh) setIsRefreshingRoster(true); else setIsLoading(true);
@@ -4906,20 +4909,66 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
     );
   };
 
-  // Awards the school record (+2 bonus) when a result beats it. Adjusted times never get here.
-  const claimRecordIfBroken = async (sid, value, lowerIsBetter) => {
-    if (!(value > 0)) return;
-    const oldRec = currentRecord ? parseFloat(currentRecord.record_value) : null;
-    if (oldRec !== null && !(lowerIsBetter ? value < oldRec : value > oldRec)) return;
-    const breaker = studentRoster.find(s => s.id === sid);
-    if (!breaker) return;
-    await supabase.from('event_results').update({ is_new_record: true }).eq('event_activity_id', activity.id).eq('student_id', sid);
-    const payload = { school_id: user.school_id, activity_name: activity.name.trim(), age_group: (activity.ageGroup||'').replace(/[\s/\\-]/g,''), gender: activity.gender, record_value: value, record_holder: `${breaker.first_name} ${breaker.last_name} (${breaker.house})` };
-    const { error } = await supabase.from('event_records').upsert(payload, { onConflict: 'school_id, activity_name, age_group, gender' });
-    if (error) throw error;
-    setCurrentRecord(payload);
+  // School records during the event. Breaking a record stores the record it replaced (record_prev) on the
+  // breaker's result, so if that result is undone or edited below it, the old record comes back and the
+  // +2 bonus is removed. value null = no eligible result (none left, or an adjusted time).
+  const recordKey = { school_id: user.school_id, activity_name: activity.name.trim(), age_group: (activity.ageGroup||'').replace(/[\s/\\-]/g,''), gender: activity.gender };
+  const holderLabel = s => `${s.first_name} ${s.last_name} (${s.house})`;
+  const saveRecord = async rec => {
+    if (rec) {
+      const { error } = await supabase.from('event_records').upsert(rec, { onConflict: 'school_id, activity_name, age_group, gender' });
+      if (error) throw error;
+    } else {
+      const { error } = await supabase.from('event_records').delete().match(recordKey);
+      if (error) throw error;
+    }
+    recordRef.current = rec;
+    setCurrentRecord(rec);
     if (refreshRecords) refreshRecords();
-    showToast(`🏆 NEW RECORD! ${breaker.first_name} set a new record of ${value}!`);
+  };
+  const reconcileRecord = async (sid, value, lowerIsBetter, row) => {
+    const student = studentRoster.find(s => s.id === sid);
+    if (!student) return;
+    if (row === undefined) {
+      const { data, error } = await supabase.from('event_results').select('is_new_record, record_prev')
+        .eq('event_activity_id', activity.id).eq('student_id', sid).maybeSingle();
+      if (error) throw error;
+      row = data;
+    }
+    const beats = (a, b) => lowerIsBetter ? a < b : a > b;
+    const rec = recordRef.current;
+    const iHoldIt = !!rec && rec.record_holder === holderLabel(student);
+    const setFlag = async (flag, prev) => {
+      const { error } = await supabase.from('event_results').update({ is_new_record: flag, record_prev: prev })
+        .eq('event_activity_id', activity.id).eq('student_id', sid);
+      if (error) throw error;
+    };
+    const mine = v => ({ ...recordKey, record_value: v, record_holder: holderLabel(student) });
+
+    if (row?.is_new_record) {
+      const prev = row.record_prev; // { record_value, record_holder }, or null when there was no record before
+      if (!(value > 0) || (prev && !beats(value, parseFloat(prev.record_value)))) {
+        await setFlag(false, null);
+        if (iHoldIt) {
+          await saveRecord(prev ? { ...recordKey, ...prev } : null);
+          showToast(prev ? `Record undone — back to ${prev.record_value} (${prev.record_holder})` : 'Record undone — no record for this event now', 'warning');
+        }
+        return;
+      }
+      if (iHoldIt) {
+        if (parseFloat(rec.record_value) !== value) await saveRecord(mine(value));
+      } else if (rec && beats(value, parseFloat(rec.record_value))) {
+        await setFlag(true, { record_value: rec.record_value, record_holder: rec.record_holder });
+        await saveRecord(mine(value));
+        showToast(`🏆 NEW RECORD! ${student.first_name} set a new record of ${value}!`);
+      }
+      return;
+    }
+    if (!(value > 0)) return;
+    if (rec && !beats(value, parseFloat(rec.record_value))) return;
+    await setFlag(true, rec ? { record_value: rec.record_value, record_holder: rec.record_holder } : null);
+    await saveRecord(mine(value));
+    showToast(`🏆 NEW RECORD! ${student.first_name} set a new record of ${value}!`);
   };
 
   // --- HIGH JUMP (sports day) ---
@@ -4928,6 +4977,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
     const st = hjStats(marks);
     try {
       if (!Object.values(marks).some(m => m)) {
+        await reconcileRecord(sid, null, false);
         const { error } = await supabase.from('event_results').delete().eq('event_activity_id', activity.id).eq('student_id', sid);
         if (error) throw error;
       } else {
@@ -4935,7 +4985,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
           { event_activity_id: activity.id, student_id: sid, result_value: st.best ?? 0, attempts_json: { heights: marks }, recorded_by: user.id },
           { onConflict: 'event_activity_id,student_id' });
         if (error) throw error;
-        if (st.best) await claimRecordIfBroken(sid, st.best, false);
+        await reconcileRecord(sid, st.best, false);
       }
       setHjUnsaved(prev => { if (!prev.has(sid)) return prev; const n = new Set(prev); n.delete(sid); return n; });
       setLastSavedTime(new Date());
@@ -5097,20 +5147,8 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
           ...(isTrack ? { heat: heatSize !== 'All' ? (manualHeats[sid] || 1) : null } : {}),
           ...(isTimedRace ? { is_adjusted: adjustedIds.has(sid) } : {}),
         });
-        let recordBrokenBy = null, newRecordValue = null;
-
-        const rows = withScores.map(sid => {
-          const score = parseFloat(scores[sid]);
-          const oldRec = currentRecord ? parseFloat(currentRecord.record_value) : null;
-          const beats = (a, b) => lowerIsBetter ? a < b : a > b;
-          // Times generated from a position change are not real, so they can't set a record
-          const breaksRecord = !adjustedIds.has(sid) && (oldRec === null
-            ? (newRecordValue === null || beats(score, newRecordValue))
-            : (beats(score, oldRec) && (newRecordValue === null || beats(score, newRecordValue))));
-
-          if (breaksRecord) { newRecordValue = score; recordBrokenBy = sid; }
-          return { event_activity_id: activity.id, student_id: sid, result_value: score, recorded_by: user.id, ...heatFields(sid) };
-        });
+        const rows = withScores.map(sid =>
+          ({ event_activity_id: activity.id, student_id: sid, result_value: parseFloat(scores[sid]), recorded_by: user.id, ...heatFields(sid) }));
 
         // Append position-only entries (encoded as 9000 + placing so they rank below all timed runners)
         positionRows.forEach(({ id, value }) => {
@@ -5125,21 +5163,24 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
         const { count: verifyCount } = await supabase.from('event_results').select('*', { count: 'exact', head: true }).eq('event_activity_id', activity.id).in('student_id', rows.map(r => r.student_id));
         if (verifyCount === null || verifyCount < rows.length) throw new Error(`Verification failed: expected ${rows.length} rows, found ${verifyCount ?? 0}`);
 
-        if (recordBrokenBy) {
-          rows.forEach(r => { if (r.student_id === recordBrokenBy) r.is_new_record = true; });
-          // Write the updated flag back to the DB — the first upsert saved it as false
-          await supabase.from('event_results').update({ is_new_record: true })
-            .eq('event_activity_id', activity.id).eq('student_id', recordBrokenBy);
-          const breaker = studentRoster.find(s => s.id === recordBrokenBy);
-          const newRecPayload = { school_id: user.school_id, activity_name: activity.name.trim(), age_group: (activity.ageGroup||'').replace(/[\s/\\-]/g,''), gender: activity.gender, record_value: newRecordValue, record_holder: `${breaker.first_name} ${breaker.last_name} (${breaker.house})` };
-          await supabase.from('event_records').upsert(newRecPayload, { onConflict: 'school_id, activity_name, age_group, gender' });
-          showToast(`🏆 NEW RECORD! ${breaker.first_name} set a new record of ${newRecordValue}!`);
-          setCurrentRecord(newRecPayload);
-          if (refreshRecords) refreshRecords();
-        } else {
-          const posCount = positionRows.length;
-          const timeCount = withScores.length;
-          showToast(`Saved ${timeCount} time${timeCount !== 1 ? 's' : ''}${posCount > 0 ? ` + ${posCount} position${posCount !== 1 ? 's' : ''}` : ''}.`);
+        const posCount = positionRows.length;
+        const timeCount = withScores.length;
+        showToast(`Saved ${timeCount} time${timeCount !== 1 ? 's' : ''}${posCount > 0 ? ` + ${posCount} position${posCount !== 1 ? 's' : ''}` : ''}.`);
+
+        // Records, best result first so only the best can claim a broken record. Adjusted times are not
+        // eligible, and a previous record breaker whose time got worse loses the record again.
+        try {
+          const { data: flagRows, error: flagErr } = await supabase.from('event_results').select('student_id, is_new_record, record_prev')
+            .eq('event_activity_id', activity.id).in('student_id', withScores);
+          if (flagErr) throw flagErr;
+          const flagMap = Object.fromEntries((flagRows || []).map(r => [r.student_id, r]));
+          const ordered = [...withScores].sort((a, b) => lowerIsBetter ? parseFloat(scores[a]) - parseFloat(scores[b]) : parseFloat(scores[b]) - parseFloat(scores[a]));
+          for (const sid of ordered) {
+            await reconcileRecord(sid, adjustedIds.has(sid) ? null : parseFloat(scores[sid]), lowerIsBetter, flagMap[sid] || null);
+          }
+        } catch (recErr) {
+          console.error('Record update failed:', recErr);
+          showToast(`Results saved, but the record couldn't be updated: ${recErr?.message || 'database error'}`, 'error');
         }
       }
     } catch (err) { console.error(err); setSaveError(navigator.onLine === false ? 'No internet connection — scores NOT saved. Reconnect and tap Save again.' : 'Save failed (server error) — scores NOT saved. Please tap Save again.'); return; } finally { setIsSaving(false); }
@@ -5233,7 +5274,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
           const { error: resErr } = await supabase.from('event_results').upsert({ event_activity_id: activity.id, student_id: activeStudentId, result_value: updatedBest, recorded_by: user.id }, { onConflict: 'event_activity_id,student_id' });
           if (resErr) throw resErr;
           setScores(prev => ({ ...prev, [activeStudentId]: updatedBest }));
-          await claimRecordIfBroken(activeStudentId, updatedBest, (activity.higherIsBetter ?? true) === false);
+          await reconcileRecord(activeStudentId, updatedBest, (activity.higherIsBetter ?? true) === false);
         }
       }
     } catch (e) { showToast('Failed to save attempt', 'error'); }
