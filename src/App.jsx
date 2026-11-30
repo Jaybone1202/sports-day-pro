@@ -5120,7 +5120,20 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
 
   const isValidScore = (v) => { const n = parseFloat(v); return isFinite(n) && n >= 0 && n < 100000; };
 
-  const handleSaveResults = async () => {
+  const latestEntryRef = React.useRef({});
+  latestEntryRef.current = { scores, positionOverrides, manualHeats, adjustedIds };
+  const saveResultsRef = React.useRef(null);
+  // Sports day: save automatically 2 s after the last change (field attempts and high jump save per entry already)
+  useEffect(() => {
+    if (isTrial || isHighJumpEvent || activity.attemptsEnabled || !isDirty || isSaving || isLocked || isLoading) return;
+    const t = setTimeout(() => saveResultsRef.current?.({ auto: true }), 2000);
+    return () => clearTimeout(t);
+  }, [isTrial, isHighJumpEvent, activity.attemptsEnabled, isDirty, isSaving, isLocked, isLoading, scores, positionOverrides, manualHeats, adjustedIds]);
+
+  // auto: the background autosave (sports day). It saves quietly and never moves on to the next heat.
+  const handleSaveResults = async (opts) => {
+    const auto = opts?.auto === true;
+    const snapshot = { scores, positionOverrides, manualHeats, adjustedIds };
     // Merge position overrides (position-only students) into a combined result set
     const positionRows = isHybridTrack
       ? Object.entries(positionOverrides).filter(([, v]) => v !== null).map(([id, pos]) => ({ id, value: HYBRID_POSITION_OFFSET + pos }))
@@ -5133,10 +5146,14 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
       if (isTrial && tScoringMode === 'heights') return v !== undefined && v !== null && v.toString().trim() !== '';
       return v && v.toString().trim() !== '';
     });
+    // Saved results whose box has since been emptied: these get deleted (and any record they set undone)
+    const rosterIds = new Set(studentRoster.map(s => s.id));
+    const cleared = isTrial ? [] : [...new Set(savedResults.map(r => r.student_id))]
+      .filter(id => rosterIds.has(id) && !withScores.includes(id) && !positionIds.has(id));
     // Trials: allow saving with 0 scores (bookmarks session so it can be reopened safely)
-    if (!isTrial && withScores.length === 0 && positionRows.length === 0) { showToast('No scores entered.', 'error'); return; }
+    if (!isTrial && withScores.length === 0 && positionRows.length === 0 && cleared.length === 0) { if (!auto) showToast('No scores entered.', 'error'); else setIsDirty(false); return; }
     const invalid = withScores.filter(id => !isValidScore(scores[id]));
-    if (invalid.length > 0) { showToast('One or more scores are invalid. Check for negative or non-numeric values.', 'error'); return; }
+    if (invalid.length > 0) { if (!auto) showToast('One or more scores are invalid. Check for negative or non-numeric values.', 'error'); return; }
     setIsSaving(true);
     try {
       if (isTrial) {
@@ -5173,8 +5190,15 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
         showToast(withScores.length > 0 ? `Saved ${withScores.length} trial records!` : 'Session bookmarked — no scores yet');
       } else if (isPlacingMode) {
         const rows = withScores.map(sid => ({ event_activity_id: activity.id, student_id: sid, result_value: parseFloat(scores[sid]), recorded_by: user.id, is_new_record: false }));
-        await supabase.from('event_results').upsert(rows, { onConflict: 'event_activity_id,student_id' });
-        showToast(`Saved ${rows.length} placing results!`);
+        if (rows.length > 0) {
+          const { error: placeErr } = await supabase.from('event_results').upsert(rows, { onConflict: 'event_activity_id,student_id' });
+          if (placeErr) throw placeErr;
+        }
+        if (cleared.length > 0) {
+          const { error: delErr } = await supabase.from('event_results').delete().eq('event_activity_id', activity.id).in('student_id', cleared);
+          if (delErr) throw delErr;
+        }
+        if (!auto) showToast(`Saved ${rows.length} placing results!`);
       } else {
         const isTrack = activity.type === 'track';
         const lowerIsBetter = isTrack || activity.type === 'long_distance' || activity.type === 'relay' || activity.higherIsBetter === false;
@@ -5193,15 +5217,23 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
 
         // FIX: Set the record flag exactly once (removed the duplicate block that was below the upsert)
         // Save results first — only update the record if the save succeeds
-        const { error: resultsErr } = await supabase.from('event_results').upsert(rows, { onConflict: 'event_activity_id,student_id' });
-        if (resultsErr) throw resultsErr;
-        // Verify the write actually persisted (guards against silent failures during DB outages)
-        const { count: verifyCount } = await supabase.from('event_results').select('*', { count: 'exact', head: true }).eq('event_activity_id', activity.id).in('student_id', rows.map(r => r.student_id));
-        if (verifyCount === null || verifyCount < rows.length) throw new Error(`Verification failed: expected ${rows.length} rows, found ${verifyCount ?? 0}`);
+        if (rows.length > 0) {
+          const { error: resultsErr } = await supabase.from('event_results').upsert(rows, { onConflict: 'event_activity_id,student_id' });
+          if (resultsErr) throw resultsErr;
+          // Verify the write actually persisted (guards against silent failures during DB outages)
+          const { count: verifyCount } = await supabase.from('event_results').select('*', { count: 'exact', head: true }).eq('event_activity_id', activity.id).in('student_id', rows.map(r => r.student_id));
+          if (verifyCount === null || verifyCount < rows.length) throw new Error(`Verification failed: expected ${rows.length} rows, found ${verifyCount ?? 0}`);
+        }
+        // Emptied boxes: undo any record the result had set, then delete it
+        for (const sid of cleared) await reconcileRecord(sid, null, lowerIsBetter);
+        if (cleared.length > 0) {
+          const { error: delErr } = await supabase.from('event_results').delete().eq('event_activity_id', activity.id).in('student_id', cleared);
+          if (delErr) throw delErr;
+        }
 
         const posCount = positionRows.length;
         const timeCount = withScores.length;
-        showToast(`Saved ${timeCount} time${timeCount !== 1 ? 's' : ''}${posCount > 0 ? ` + ${posCount} position${posCount !== 1 ? 's' : ''}` : ''}.`);
+        if (!auto) showToast(`Saved ${timeCount} time${timeCount !== 1 ? 's' : ''}${posCount > 0 ? ` + ${posCount} position${posCount !== 1 ? 's' : ''}` : ''}.`);
 
         // Records, best result first so only the best can claim a broken record. Adjusted times are not
         // eligible, and a previous record breaker whose time got worse loses the record again.
@@ -5221,18 +5253,24 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
       }
     } catch (err) { console.error(err); setSaveError(navigator.onLine === false ? 'No internet connection — scores NOT saved. Reconnect and tap Save again.' : 'Save failed (server error) — scores NOT saved. Please tap Save again.'); return; } finally { setIsSaving(false); }
 
-    try { localStorage.removeItem(`sdp-score-backup-${activity.id}`); } catch (e) {}
+    // Only mark clean if nothing was typed while this save was running (otherwise autosave goes again)
+    const latest = latestEntryRef.current;
+    const unchanged = latest.scores === snapshot.scores && latest.positionOverrides === snapshot.positionOverrides
+      && latest.manualHeats === snapshot.manualHeats && latest.adjustedIds === snapshot.adjustedIds;
+    if (unchanged) {
+      try { localStorage.removeItem(`sdp-score-backup-${activity.id}`); } catch (e) {}
+      setIsDirty(false);
+    }
     setSaveError(null);
-    setIsDirty(false);
     setLastSavedTime(new Date());
-    setSavedStudentIds(prev => new Set([
-      ...prev,
-      ...Object.keys(scores).filter(id => scores[id] && scores[id].toString().trim() !== ''),
-      ...positionRows.map(r => r.id),
-    ]));
+    setSavedStudentIds(prev => {
+      const next = new Set([...prev, ...withScores, ...positionRows.map(r => r.id)]);
+      cleared.forEach(id => next.delete(id));
+      return next;
+    });
 
-    // Advance to next heat automatically
-    if (heatSize !== 'All') {
+    // Advance to next heat automatically (only when Save Heat is pressed)
+    if (!auto && heatSize !== 'All') {
       setSavedHeats(prev => new Set([...prev, activeHeat]));
       const nextHeat = activeHeat + 1;
       if (groupedRoster[nextHeat]) {
@@ -5242,6 +5280,8 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
       }
     }
   };
+
+  saveResultsRef.current = handleSaveResults;
 
   const handleFlagSubmit = async () => {
     if (!flagMessage.trim()) { showToast('Please describe the issue', 'error'); return; }
@@ -5834,6 +5874,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
           <div className="flex flex-col items-end gap-1">
             {isLocked && <span className="text-xs text-amber-600 dark:text-amber-400 flex items-center gap-1"><Lock size={11}/> Event locked by organiser</span>}
             {lastSavedTime && !isDirty && !saveError && <span className="text-xs text-emerald-600 dark:text-emerald-400 flex items-center gap-1"><CheckCircle2 size={11}/> Saved {lastSavedTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>}
+            {!isTrial && isDirty && !saveError && <span className="text-xs text-slate-400 flex items-center gap-1"><Loader2 size={11} className={isSaving ? 'animate-spin' : ''}/> {isSaving ? 'Saving…' : 'Autosaving…'}</span>}
             <Button onClick={handleSaveResults} variant="primary" disabled={isSaving || isLoading || studentRoster.length === 0 || isLocked}>
               {isSaving ? <><Loader2 className="animate-spin" size={18}/> Saving...</> : <><Save size={18}/> Save{heatSize !== 'All' ? ` Heat ${activeHeat}` : ''}</>}
             </Button>
