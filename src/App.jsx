@@ -5349,7 +5349,14 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
 
   // --- HIGH JUMP (sports day) ---
   // Each tap saves that athlete straight away, like the field attempts mode.
-  const hjPersist = async (sid, marks) => {
+  // Saves run one after another: quick taps (✗ ✗ ✗) sent at once could reach the database out of order,
+  // leaving an older set of marks saved over the newer one
+  const hjQueue = React.useRef(Promise.resolve());
+  const hjPersist = (sid, marks) => {
+    hjQueue.current = hjQueue.current.then(() => hjPersistNow(sid, marks));
+    return hjQueue.current;
+  };
+  const hjPersistNow = async (sid, marks) => {
     const st = hjStats(marks);
     try {
       if (!Object.values(marks).some(m => m)) {
