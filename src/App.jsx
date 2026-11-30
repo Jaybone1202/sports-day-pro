@@ -405,7 +405,6 @@ const scoreActivityResults = (act, actResults) => {
       const tied = prev && perf(prev, res) === 0;
       res.place = tied ? prev.place : place + 1;
       pts = table[res.place - 1] ?? 0;
-      if (tied && hj.has(res) && pts > 0) { res.needs_jumpoff = true; prev.needs_jumpoff = true; }
       place++;
       prev = res;
     }
@@ -415,6 +414,11 @@ const scoreActivityResults = (act, actResults) => {
     res.team_points = pts;
   });
   if (relay) actResults.forEach(r => { const l = leaderOf.get(teamOf(r)); if (l !== r) { r.calculated_points = 0; r.team_points = l.team_points; r.place = l.place; } });
+  // High jump: a tie in the points only needs a jump-off once every athlete in it is out (three fails).
+  // While any of them is still jumping the competition hasn't finished, so nothing is flagged.
+  const hjGroups = new Map();
+  leaders.forEach(r => { if (hj.has(r) && r.place && (table[r.place - 1] ?? 0) > 0) { const g = hjGroups.get(r.place) || []; g.push(r); hjGroups.set(r.place, g); } });
+  hjGroups.forEach(g => { if (g.length > 1 && g.every(r => hj.get(r).out)) g.forEach(r => { r.needs_jumpoff = true; }); });
   return actResults;
 };
 
@@ -5480,6 +5484,27 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
     return () => clearTimeout(t);
   }, [isTrial, isHighJumpEvent, activity.attemptsEnabled, isDirty, isSaving, isLocked, isLoading, scores, positionOverrides, manualHeats, adjustedIds]);
 
+  // Relays: a runner swapped into a team after its time was entered takes the team's time, and a runner
+  // marked out who already has a saved time triggers a save so that row is removed
+  useEffect(() => {
+    if (isTrial || !isRelayActivity || isLoading) return;
+    const byHouse = {};
+    studentRoster.forEach(s => { const h = s.house || 'Unassigned'; (byHouse[h] = byHouse[h] || []).push(s.id); });
+    const has = id => scores[id] != null && String(scores[id]).trim() !== '';
+    const fill = [];
+    Object.values(byHouse).forEach(ids => {
+      const src = ids.find(has);
+      if (src) ids.filter(id => !has(id)).forEach(id => fill.push([id, scores[src], adjustedIds.has(src)]));
+    });
+    const absentSaved = eventAbsentees.some(a => savedResults.some(r => r.student_id === a.id));
+    if (fill.length === 0 && !absentSaved) return;
+    if (fill.length) {
+      setScores(prev => { const n = { ...prev }; fill.forEach(([id, v]) => { n[id] = v; }); return n; });
+      setAdjustedIds(prev => { const n = new Set(prev); fill.forEach(([id, , adj]) => { if (adj) n.add(id); }); return n; });
+    }
+    setIsDirty(true);
+  }, [isTrial, isRelayActivity, isLoading, studentRoster, eventAbsentees, savedResults]);
+
   // auto: the background autosave (sports day). It saves quietly and never moves on to the next heat.
   const handleSaveResults = async (opts) => {
     const auto = opts?.auto === true;
@@ -5489,8 +5514,10 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
       ? Object.entries(positionOverrides).filter(([, v]) => v !== null).map(([id, pos]) => ({ id, value: HYBRID_POSITION_OFFSET + pos }))
       : [];
     const positionIds = new Set(positionRows.map(r => r.id));
+    // Relays: a runner marked out loses the team time (their saved row is deleted below)
+    const relayDrop = (!isTrial && isRelayActivity) ? new Set(eventAbsentees.map(a => a.id)) : new Set();
     const withScores = Object.keys(scores).filter(id => {
-      if (positionIds.has(id)) return false;
+      if (positionIds.has(id) || relayDrop.has(id)) return false;
       const v = scores[id];
       // Heights mode: allow score=0 (attempted but cleared nothing)
       if (isTrial && tScoringMode === 'heights') return v !== undefined && v !== null && v.toString().trim() !== '';
@@ -5499,7 +5526,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
     // Saved results whose box has since been emptied: these get deleted (and any record they set undone)
     const rosterIds = new Set(studentRoster.map(s => s.id));
     const cleared = isTrial ? [] : [...new Set(savedResults.map(r => r.student_id))]
-      .filter(id => rosterIds.has(id) && !withScores.includes(id) && !positionIds.has(id));
+      .filter(id => (rosterIds.has(id) || relayDrop.has(id)) && !withScores.includes(id) && !positionIds.has(id));
     // Trials: allow saving with 0 scores (bookmarks session so it can be reopened safely)
     if (!isTrial && withScores.length === 0 && positionRows.length === 0 && cleared.length === 0) { if (!auto) showToast('No scores entered.', 'error'); else setIsDirty(false); return; }
     const invalid = withScores.filter(id => !isValidScore(scores[id]));
@@ -5554,7 +5581,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
         // Sprint results remember their heat so house points can score the championship heat separately
         const heatFields = sid => ({
           ...(isTrack ? { heat: heatSize !== 'All' ? (manualHeats[sid] || 1) : null } : {}),
-          ...(isTimedRace ? { is_adjusted: adjustedIds.has(sid) } : {}),
+          ...((isTimedRace || isRelayActivity) ? { is_adjusted: adjustedIds.has(sid) } : {}),
         });
         const rows = withScores.map(sid =>
           ({ event_activity_id: activity.id, student_id: sid, result_value: parseFloat(scores[sid]), recorded_by: user.id, ...heatFields(sid) }));
@@ -5581,7 +5608,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
 
         const posCount = positionRows.length;
         const timeCount = withScores.length;
-        if (!auto) showToast(`Saved ${timeCount} time${timeCount !== 1 ? 's' : ''}${posCount > 0 ? ` + ${posCount} position${posCount !== 1 ? 's' : ''}` : ''}.`);
+        if (!auto) showToast(isRelayActivity ? 'Relay times saved.' : `Saved ${timeCount} time${timeCount !== 1 ? 's' : ''}${posCount > 0 ? ` + ${posCount} position${posCount !== 1 ? 's' : ''}` : ''}.`);
 
         // Records: flag every result under the record from before the event; the best holds it
         try {
@@ -5843,6 +5870,130 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
     </button>
   );
 
+  // --- RELAY UI (sports day) ---
+  // One time per house team. Results are still stored per runner (each runner gets the team time), and
+  // scoring counts each house once: 7 / 5 / 3.
+  if (isRelayActivity && !isTrial && !isPlacingMode) {
+    const teams = Object.entries(studentRoster.reduce((m, s) => { const h = s.house || 'Unassigned'; (m[h] = m[h] || []).push(s); return m; }, {}))
+      .map(([house, runners]) => ({ house, runners: [...runners].sort((a, b) => (a.best_trial_score ?? 999) - (b.best_trial_score ?? 999) || byName(a, b)) }))
+      .sort((a, b) => a.house.localeCompare(b.house));
+    const teamRaw = t => { const r = t.runners.find(s => scores[s.id] != null && String(scores[s.id]).trim() !== ''); return r ? String(scores[r.id]) : ''; };
+    const teamSec = t => { const n = parseFloat(teamRaw(t)); return isFinite(n) && n > 0 && n < HYBRID_POSITION_OFFSET ? n : null; };
+    const teamPosOnly = t => { const n = parseFloat(teamRaw(t)); return n >= HYBRID_POSITION_OFFSET ? n - HYBRID_POSITION_OFFSET : null; };
+    const teamRank = t => {
+      const p = teamPosOnly(t); if (p != null) return p;
+      const mine = teamSec(t); if (mine == null) return null;
+      return 1 + teams.filter(o => o !== t && (teamSec(o) ?? Infinity) < mine).length;
+    };
+    const teamAdjusted = t => t.runners.some(s => adjustedIds.has(s.id));
+    const setTeam = (t, val, adjusted) => {
+      setScores(prev => { const n = { ...prev }; t.runners.forEach(s => { n[s.id] = val; }); return n; });
+      setAdjustedIds(prev => { const n = new Set(prev); t.runners.forEach(s => { if (adjusted) n.add(s.id); else n.delete(s.id); }); return n; });
+      setIsDirty(true);
+    };
+    // Picking a position: with other times entered, the team gets a time that produces that position
+    // (marked adjusted, so it can't set a record); with no times at all it is stored as a position only.
+    const setTeamRank = (t, rStr) => {
+      const r = parseInt(rStr, 10); if (!r) return;
+      const others = teams.filter(o => o !== t).map(teamSec).filter(v => v != null).sort((a, b) => a - b);
+      if (others.length === 0) { setTeam(t, String(HYBRID_POSITION_OFFSET + r), true); return; }
+      let target = r === 1 ? others[0] - 1 : r > others.length ? others[others.length - 1] + 1 : (others[r - 2] + others[r - 1]) / 2;
+      if (target <= 0) target = others[0] / 2;
+      setTeam(t, String(Math.round(target * 1000) / 1000), true);
+    };
+    const teamPointsId = t => (t.runners.find(s => pointsBySid[s.id]) || {}).id;
+
+    return (
+      <div className="space-y-4 relative">
+        <ConfirmModal isOpen={showUnsavedWarning} title="Unsaved Times" message="You have relay times that haven't been saved yet. Leave anyway?"
+          confirmText="Leave" onConfirm={confirmClose} onCancel={() => setShowUnsavedWarning(false)}/>
+        {kickModal}
+        {flagModal}
+        <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-700 pb-4 gap-3 flex-wrap">
+          <div className="flex items-center gap-3">
+            <Button onClick={handleClose} variant="secondary" className="!px-3 !py-2"><ArrowLeft size={18}/></Button>
+            <div>
+              <h2 className="text-xl font-bold text-slate-900 dark:text-white">{activity.name}</h2>
+              <p className="text-sm text-slate-500 dark:text-slate-400">
+                {activity.ageGroup} {activity.gender} · RELAY · one time per house
+                {currentRecord && <span className="ml-2 text-amber-600 dark:text-amber-400">Record {currentRecord.record_value}s{currentRecord.record_holder ? ` (${currentRecord.record_holder})` : ''}</span>}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 flex-wrap justify-end">
+            {isLocked && <span className="text-xs text-amber-600 dark:text-amber-400 flex items-center gap-1"><Lock size={11}/> Event locked by organiser</span>}
+            {flagButton}
+            {lastSavedTime && !isDirty && !saveError && <span className="text-xs text-emerald-600 dark:text-emerald-400 flex items-center gap-1"><CheckCircle2 size={11}/> Saved {lastSavedTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>}
+            {isDirty && !saveError && <span className="text-xs text-slate-400 flex items-center gap-1"><Loader2 size={11} className={isSaving ? 'animate-spin' : ''}/> {isSaving ? 'Saving…' : 'Autosaving…'}</span>}
+            <Button onClick={handleSaveResults} variant="primary" disabled={isSaving || isLoading || studentRoster.length === 0 || isLocked}>
+              {isSaving ? <><Loader2 className="animate-spin" size={18}/> Saving...</> : <><Save size={18}/> Save</>}
+            </Button>
+          </div>
+        </div>
+
+        {saveError && (
+          <div className="flex items-center gap-3 bg-red-50 dark:bg-red-900/30 border border-red-300 dark:border-red-700 rounded-xl px-4 py-3">
+            <AlertTriangle size={20} className="text-red-600 dark:text-red-400 shrink-0"/>
+            <p className="flex-1 text-sm font-semibold text-red-700 dark:text-red-300">{saveError}</p>
+            <button onClick={handleSaveResults} disabled={isSaving} className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white text-sm font-bold rounded-lg transition-colors shrink-0">
+              {isSaving ? 'Retrying…' : 'Retry Save'}
+            </button>
+          </div>
+        )}
+
+        {isLoading ? (
+          <div className="text-center py-12"><Loader2 className="animate-spin mx-auto text-slate-400" size={28}/></div>
+        ) : teams.length === 0 ? (
+          <p className="text-center py-12 text-slate-500 text-sm">No teams yet. Relay teams come from the sprint trial times.</p>
+        ) : (
+          <div className="grid gap-3 md:grid-cols-3">
+            {teams.map(t => {
+              const rank = teamRank(t);
+              const posOnly = teamPosOnly(t) != null;
+              const adj = teamAdjusted(t);
+              const pid = teamPointsId(t);
+              return (
+                <div key={t.house} className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white/80 dark:bg-slate-800/60 p-3 space-y-3">
+                  <div className="flex items-center gap-2">
+                    <span className={`inline-block w-3 h-3 rounded-full ${getHouseColor(t.house, houseColors)}`}/>
+                    <span className="font-bold text-slate-900 dark:text-white flex-1">{t.house}</span>
+                    {rank && <span className="text-sm font-bold text-sky-600 dark:text-sky-400">#{rank}</span>}
+                    <span className="text-xs text-slate-400">{pid ? pointsCell(pid) : '—'} pts</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <select value={rank ?? ''} onChange={e => setTeamRank(t, e.target.value)} disabled={isLocked}
+                      title="Finishing position — changing it adjusts the time to match"
+                      className={`w-16 px-1 py-2 border rounded-xl text-center font-bold outline-none focus:ring-2 focus:ring-sky-400 ${adj ? 'border-amber-300 bg-amber-50 text-amber-700 dark:bg-amber-900/20 dark:text-amber-300 dark:border-amber-700' : 'border-slate-200 bg-slate-50 dark:bg-slate-700 dark:text-white dark:border-slate-600'}`}>
+                      <option value="">Pos</option>
+                      {teams.map((_, i) => <option key={i + 1} value={i + 1}>{i + 1}</option>)}
+                    </select>
+                    <input type="number" inputMode="decimal" step="any" disabled={isLocked}
+                      value={posOnly ? '' : teamRaw(t)} placeholder={posOnly ? 'no time' : '0.00'}
+                      onChange={e => setTeam(t, e.target.value, false)}
+                      className={`flex-1 min-w-0 px-3 py-2 border rounded-xl focus:ring-2 focus:ring-sky-400 outline-none text-right font-mono text-base dark:text-white [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none ${adj ? 'border-amber-300 bg-amber-50 dark:bg-amber-900/20 dark:border-amber-700' : 'border-slate-200 dark:border-slate-600 bg-slate-50 dark:bg-slate-700'}`}/>
+                    <span className="text-xs text-slate-400 font-medium w-8">{adj ? <span className="text-amber-600 font-bold">adj</span> : 'Secs'}</span>
+                  </div>
+                  <div className="space-y-0.5">
+                    {t.runners.map((s, i) => (
+                      <div key={s.id} className="flex items-center gap-2 text-sm">
+                        <span className="w-4 text-xs text-slate-400">{i + 1}</span>
+                        <span className="flex-1 truncate text-slate-700 dark:text-slate-200">{s.first_name} {s.last_name}</span>
+                        <span className="text-xs text-slate-400">{s.class}</span>
+                        {kickButton(s.id)}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+        {excludedBar}
+        {pointsBar}
+      </div>
+    );
+  }
+
   // --- HIGH JUMP UI (sports day) ---
   if (isHighJumpEvent) {
     const stats = Object.fromEntries(studentRoster.map(s => [s.id, hjStats(hjMarks[s.id] || {})]));
@@ -5951,14 +6102,15 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
         </div>
 
         {jumpOffGroups.length > 0 && (
-          <div className="rounded-xl border border-amber-400 dark:border-amber-600 bg-amber-50 dark:bg-amber-900/20 px-4 py-3 space-y-1">
-            <p className="text-sm font-bold text-amber-800 dark:text-amber-300 flex items-center gap-2"><AlertTriangle size={16}/> Jump-off needed</p>
+          <div className="rounded-xl border border-slate-200 dark:border-slate-700 border-l-4 border-l-amber-400 bg-white/80 dark:bg-slate-800/60 px-4 py-2.5 space-y-1">
+            <p className="text-sm font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-2"><AlertTriangle size={15} className="text-amber-500"/> Jump-off needed</p>
             {jumpOffGroups.map((g, i) => {
               const sg = stats[g[0].student_id] || hjStats(g[0].attempts_json?.heights || {});
-              const names = g.map(r => { const s = studentRoster.find(x => x.id === r.student_id); return s ? `${s.first_name} ${s.last_name}` : '?'; }).join(' and ');
-              const failedAt = hjHeights.find(h => parseFloat(h) > (sg.best ?? 0));
-              return <p key={i} className="text-sm text-amber-800 dark:text-amber-200">{names}: tied for place {g[0].place} at {sg.best != null ? `${sg.best.toFixed(2)}m` : '—'} ({sg.failsAtBest} fails there, {sg.totalFails} in total). Add a height between {sg.best != null ? `${sg.best.toFixed(2)}m` : 'their best'}{failedAt ? ` and ${failedAt}m` : ''} with "Other", then give each one attempt. If both clear or both fail, try again at a new in-between height.</p>;
+              const names = g.map(r => { const s = studentRoster.find(x => x.id === r.student_id); return s ? `${s.first_name} ${s.last_name}` : '?'; }).join(', ');
+              const failedAt = hjHeights.find(h => parseFloat(h) > (sg.best ?? 0) && Object.values(g).every(r => ((hjMarks[r.student_id] || {})[h] || '').includes('x')));
+              return <p key={i} className="text-sm text-slate-600 dark:text-slate-300"><b className="text-slate-800 dark:text-slate-100">Place {g[0].place}:</b> {names} <span className="text-slate-400">· {sg.best != null ? `${sg.best.toFixed(2)}m` : '—'}, {sg.failsAtBest}/{sg.totalFails} fails</span>{failedAt ? <span className="text-slate-400"> · jump between {sg.best?.toFixed(2)}m and {failedAt}m</span> : null}</p>;
             })}
+            <p className="text-xs text-slate-400">Add the in-between height with "Other" and give each athlete one attempt. If they all clear or all fail, go again at a new height.</p>
           </div>
         )}
 
@@ -5977,13 +6129,13 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
               const canPass = !!hjActive && !isLocked && !c && !st.out;
               const canUndo = !!hjActive && !isLocked && !!c;
               return (
-                <div key={student.id} className={`rounded-xl border px-3 py-2 md:flex md:flex-wrap md:items-center md:gap-x-4 ${isJumpOff ? 'border-amber-400 dark:border-amber-600 bg-amber-50 dark:bg-amber-900/20' : st.out ? 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40 opacity-70' : canAttempt ? 'border-sky-200 dark:border-sky-800 bg-white/80 dark:bg-slate-800/60' : 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/60 dark:bg-emerald-900/10'}`}>
+                <div key={student.id} className={`rounded-xl border px-3 py-2 md:flex md:flex-wrap md:items-center md:gap-x-4 ${isJumpOff ? 'border-slate-200 dark:border-slate-700 border-l-4 border-l-amber-400 bg-white/80 dark:bg-slate-800/60' : st.out ? 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40 opacity-70' : canAttempt ? 'border-sky-200 dark:border-sky-800 bg-white/80 dark:bg-slate-800/60' : 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/60 dark:bg-emerald-900/10'}`}>
                   <div className="flex items-center gap-3 md:flex-1 min-w-0">
                     <div className="flex-1 min-w-0">
                       <p className="text-sm font-semibold text-slate-800 dark:text-slate-100 truncate">
                         {rankMap[student.id] && <span className="mr-1.5 text-sky-600 dark:text-sky-400">#{rankMap[student.id]}</span>}
                         {student.first_name} {student.last_name}
-                        {isJumpOff ? <span className="ml-2 text-xs font-bold text-amber-600 dark:text-amber-400">JUMP-OFF</span> : st.out && <span className="ml-2 text-xs font-bold text-red-500">OUT</span>}
+                        {isJumpOff ? <span className="ml-2 px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wide bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300">Jump-off</span> : st.out && <span className="ml-2 text-xs font-bold text-red-500">OUT</span>}
                       </p>
                       <p className="text-xs text-slate-400 mt-0.5 flex items-center gap-1.5">
                         <span className={`inline-block w-2 h-2 rounded-full ${getHouseColor(student.house, houseColors)}`}/>
