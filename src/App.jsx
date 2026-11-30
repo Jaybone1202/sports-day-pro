@@ -174,6 +174,7 @@ import {
   UserMinus,
   UserPlus,
   Medal,
+  Award,
   Printer,
   Palette,
   X,
@@ -2667,6 +2668,284 @@ const StudentDirectoryModule = ({ user, showToast, onNavigateToImport }) => {
 // FIX: Uses shared calculateStandings() instead of duplicating the logic
 // ==========================================
 
+// ==========================================
+// TROPHIES — winners worked out from the live results
+// ==========================================
+// kind: lj | hj | sp | sprint (championship heat) | md | ludorum (U13 points) | spirit (judged) | house
+// age: the event's age group; only: limit to students of this age group inside a combined event (U13s in U14 Open)
+const TROPHY_LISTS = {
+  '771fea41-67f0-4987-93e8-dcba47977c64': [
+    { no: '1',  name: 'Marijke Bester Cup',        g: 'Girls', age: 'U10', kind: 'lj' },
+    { no: '2',  name: 'Michael Upham Cup',         g: 'Boys',  age: 'U10', kind: 'lj' },
+    { no: '3',  name: 'Lisa Airth Cup',            g: 'Girls', age: 'U10', kind: 'hj' },
+    { no: '4',  name: 'Christopher Kleu Cup',      g: 'Boys',  age: 'U10', kind: 'hj' },
+    { no: '5',  name: 'Earls Cup',                 g: 'Girls', age: 'U10', kind: 'sprint', label: '80m Championship' },
+    { no: '6',  name: 'Michael Rousseau Trophy',   g: 'Boys',  age: 'U10', kind: 'sprint', label: '80m Championship' },
+    { no: '7',  name: 'Windrum Cup',               g: 'Girls', age: 'U10', kind: 'md', label: '1200m Championship' },
+    { no: '8',  name: 'Zwick Cup',                 g: 'Boys',  age: 'U10', kind: 'md', label: '1200m Championship' },
+    { no: '9',  name: 'McDonalds Cup',             g: 'Girls', age: 'U11', kind: 'lj' },
+    { no: '10', name: 'John Upham Cup',            g: 'Boys',  age: 'U11', kind: 'lj' },
+    { no: '11', name: 'Pittaway Cup',              g: 'Girls', age: 'U11', kind: 'hj' },
+    { no: '12', name: 'Adrian Fields Cup',         g: 'Boys',  age: 'U11', kind: 'hj' },
+    { no: '13', name: 'New Trophy',                g: 'Girls', age: 'U11', kind: 'sp' },
+    { no: '14', name: 'New Trophy',                g: 'Boys',  age: 'U11', kind: 'sp' },
+    { no: '15', name: 'The Mc Ewan Trophy',        g: 'Girls', age: 'U11', kind: 'sprint', label: '100m Championship' },
+    { no: '16', name: 'Garth Taljaard Cup',        g: 'Boys',  age: 'U11', kind: 'sprint', label: '100m Championship' },
+    { no: '17', name: 'Chrissie Brawn Cup',        g: 'Girls', age: 'U11', kind: 'md', label: '1200m Championship' },
+    { no: '18', name: 'Aspeling Trophy',           g: 'Boys',  age: 'U11', kind: 'md', label: '1200m Championship' },
+    { no: '19', name: 'Marian Jordaan Cup',        g: 'Girls', age: 'U12', kind: 'lj' },
+    { no: '20', name: 'Sigi Howes',                g: 'Boys',  age: 'U12', kind: 'lj' },
+    { no: '21', name: 'Orianne Wallace Cup',       g: 'Girls', age: 'U12', kind: 'hj' },
+    { no: '22', name: 'Michael Madison Cup',       g: 'Boys',  age: 'U12', kind: 'hj' },
+    { no: '23', name: 'Sam Brand Trophy',          g: 'Girls', age: 'U12', kind: 'sp' },
+    { no: '24', name: 'The Romyn Cup',             g: 'Boys',  age: 'U12', kind: 'sp' },
+    { no: '25', name: 'The Vink Cup',              g: 'Girls', age: 'U12', kind: 'sprint', label: '100m Championship' },
+    { no: '26', name: 'Rose Kain Cup',             g: 'Boys',  age: 'U12', kind: 'sprint', label: '100m Championship' },
+    { no: '27', name: 'Windrum Cup',               g: 'Girls', age: 'U12', kind: 'md', label: '1200m Championship' },
+    { no: '28', name: 'Herbert Cup',               g: 'Boys',  age: 'U12', kind: 'md', label: '1200m Championship' },
+    { no: '29', name: 'Ursula Swart Cup',          g: 'Girls', age: 'U14', only: 'U13', kind: 'lj' },
+    { no: 'U14', name: 'SV Award',                 g: 'Girls', age: 'U14', only: 'U14', kind: 'lj' },
+    { no: '30', name: 'Kevin Harrison Cup',        g: 'Boys',  age: 'U14', only: 'U13', kind: 'lj' },
+    { no: 'U14', name: 'SV Award',                 g: 'Boys',  age: 'U14', only: 'U14', kind: 'lj' },
+    { no: '31', name: 'Katie-Rose Powell Cup',     g: 'Girls', age: 'U14', only: 'U13', kind: 'hj' },
+    { no: 'U14', name: 'SV Award',                 g: 'Girls', age: 'U14', only: 'U14', kind: 'hj' },
+    { no: '32', name: 'Burford Cup',               g: 'Boys',  age: 'U14', only: 'U13', kind: 'hj' },
+    { no: 'U14', name: 'SV Award',                 g: 'Boys',  age: 'U14', only: 'U14', kind: 'hj' },
+    { no: '33', name: 'Kelly Cup',                 g: 'Girls', age: 'U14', only: 'U13', kind: 'sp' },
+    { no: 'U14', name: 'SV Award',                 g: 'Girls', age: 'U14', only: 'U14', kind: 'sp' },
+    { no: '34', name: 'Eric Nathan Cup',           g: 'Boys',  age: 'U14', only: 'U13', kind: 'sp' },
+    { no: 'U14', name: 'SV Award',                 g: 'Boys',  age: 'U14', only: 'U14', kind: 'sp' },
+    { no: '35', name: 'Walker Cup',                g: 'Girls', age: 'U14', only: 'U13', kind: 'sprint', label: '100m Championship' },
+    { no: 'U14', name: 'SV Award',                 g: 'Girls', age: 'U14', only: 'U14', kind: 'sprint', label: '100m Championship' },
+    { no: '36', name: 'Luca Liebenberg Cup',       g: 'Boys',  age: 'U14', only: 'U13', kind: 'sprint', label: '100m Championship' },
+    { no: 'U14', name: 'SV Award',                 g: 'Boys',  age: 'U14', only: 'U14', kind: 'sprint', label: '100m Championship' },
+    { no: '37', name: 'Du Plessis',                g: 'Girls', age: 'U14', only: 'U13', kind: 'md', label: '1500m Championship' },
+    { no: 'U14', name: 'SV Award',                 g: 'Girls', age: 'U14', only: 'U14', kind: 'md', label: '1500m Championship' },
+    { no: '38', name: 'Brandon Keeling Cup',       g: 'Boys',  age: 'U14', only: 'U13', kind: 'md', label: '1500m Championship' },
+    { no: 'U14', name: 'SV Award',                 g: 'Boys',  age: 'U14', only: 'U14', kind: 'md', label: '1500m Championship' },
+    { no: '39', name: 'Wade Trophy',               g: 'Girls', only: 'U13', kind: 'ludorum', label: 'Victrix Ludorum (U13 only)' },
+    { no: '40', name: 'The Peterson Cup',          g: 'Boys',  only: 'U13', kind: 'ludorum', label: 'Victor Ludorum (U13 only)' },
+    { no: '41', name: 'Paula Dollman Trophy',      kind: 'spirit', label: 'Team Spirit' },
+    { no: '42', name: 'Cock House Cup',            kind: 'house', label: 'Winning House' },
+  ],
+};
+const TROPHY_KIND_LABEL = { lj: 'Long Jump', hj: 'High Jump', sp: 'Shot Put', sprint: 'Sprint Championship', md: 'Middle Distance Championship' };
+const trophyKindOf = ea => {
+  if (isRelayEaOf(ea)) return 'relay';
+  const n = ea.name || '';
+  if (/long\s*jump/i.test(n)) return 'lj';
+  if (/high\s*jump/i.test(n)) return 'hj';
+  if (/shot/i.test(n)) return 'sp';
+  if (ea.activity_type === 'long_distance' || /\b(600|800|1000|1200|1500)\s*m?\b|middle|distance/i.test(n)) return 'md';
+  if (isTrackEaOf(ea)) return 'sprint';
+  return 'other';
+};
+const genderKey = g => /^(g|f)/i.test(String(g || '').trim()) ? 'Girls' : 'Boys';
+const stuOf = r => (Array.isArray(r.students) ? r.students[0] : r.students) || {};
+
+const TrophiesModule = ({ user, showToast }) => {
+  const [events, setEvents] = useState([]);
+  const [selectedEventId, setSelectedEventId] = useState('');
+  const [activities, setActivities] = useState([]);
+  const [results, setResults] = useState([]);
+  const [houseColors, setHouseColors] = useState({});
+  const [isLoading, setIsLoading] = useState(true);
+  const [loadedAt, setLoadedAt] = useState(null);
+  const spiritKey = `sdp-team-spirit-${selectedEventId}`;
+  const [spirit, setSpirit] = useState('');
+  const list = TROPHY_LISTS[user.school_id] || [];
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const { data: hcData } = await supabase.from('school_houses').select('*').eq('school_id', user.school_id);
+        const map = {}; (hcData || []).forEach(h => { map[h.house_name] = h.house_color; }); setHouseColors(map);
+        const { data } = await supabase.from('events').select('id, name, event_date').eq('school_id', user.school_id).order('created_at', { ascending: false });
+        setEvents(data || []);
+        if (data?.length) setSelectedEventId(data[0].id); else setIsLoading(false);
+      } catch (e) { console.error(e); showToast('Failed to load events', 'error'); setIsLoading(false); }
+    })();
+  }, [user]);
+
+  const load = useCallback(async () => {
+    if (!selectedEventId) return;
+    setIsLoading(true);
+    try {
+      const { data: acts } = await supabase.from('event_activities').select('id, name, activity_type, age_group, gender, unit, higher_is_better').eq('event_id', selectedEventId);
+      const { data: res } = acts?.length
+        ? await fetchAllRows('event_results', '*, students(*)', ['event_activity_id', 'student_id'], q => q.in('event_activity_id', acts.map(a => a.id)))
+        : { data: [] };
+      setActivities(acts || []);
+      setResults(res || []);
+      setLoadedAt(new Date());
+    } catch (e) { console.error(e); showToast('Failed to load results', 'error'); }
+    finally { setIsLoading(false); }
+  }, [selectedEventId]);
+  useEffect(() => { load(); }, [load]);
+  useEffect(() => { try { setSpirit(localStorage.getItem(spiritKey) || ''); } catch (e) { setSpirit(''); } }, [spiritKey]);
+
+  // Points for every result (same calculation as Live Standings), for the house cup and the Ludorum
+  const scored = React.useMemo(() => {
+    const copy = results.map(r => ({ ...r }));
+    const standings = calculateStandings(copy, activities, houseColors);
+    return { rows: copy, standings };
+  }, [results, activities, houseColors]);
+
+  const findEvent = t => activities.filter(ea => trophyKindOf(ea) === t.kind && normAg(ea.age_group) === t.age && genderKey(ea.gender) === t.g);
+
+  // Winner(s) of one event: place 1 by the scoring rules, among the given age group when only is set.
+  // Sprints use the championship heat (heat 1).
+  const eventWinners = t => {
+    const eas = findEvent(t);
+    if (eas.length === 0) return { status: 'missing', note: 'No matching event in this sports day' };
+    const ea = eas[0];
+    let rows = results.filter(r => r.event_activity_id === ea.id && parseFloat(r.result_value) > 0 && parseFloat(r.result_value) < 9000);
+    if (t.only) rows = rows.filter(r => normAg(stuOf(r).age_group) === t.only);
+    let note = eas.length > 1 ? `More than one matching event — using ${ea.name}` : '';
+    if (t.kind === 'sprint') {
+      const champ = rows.filter(r => !(r.heat > 1));
+      if (champ.length) rows = champ;
+      else if (rows.length) note = `No ${t.only || ''} runner in the championship heat — fastest from any heat`.replace('  ', ' ');
+    }
+    if (rows.length === 0) return { status: 'pending', ea, note: note || 'No results yet' };
+    const ranked = scoreActivityResults(ea, rows.map(r => ({ ...r, heat: null })));
+    const winners = ranked.filter(r => r.place === 1);
+    return { status: winners.some(w => w.needs_jumpoff) ? 'jumpoff' : 'ok', ea, winners, note, tied: winners.length > 1 };
+  };
+
+  const ludorum = t => {
+    const tally = {};
+    scored.rows.forEach(r => {
+      const ea = activities.find(a => a.id === r.event_activity_id);
+      if (!ea || isRelayEaOf(ea)) return;
+      const s = stuOf(r);
+      if (normAg(s.age_group) !== t.only || genderKey(s.gender) !== t.g) return;
+      tally[r.student_id] = tally[r.student_id] || { s, pts: 0, events: 0 };
+      tally[r.student_id].pts += r.calculated_points || 0;
+      tally[r.student_id].events += 1;
+    });
+    return Object.values(tally).sort((a, b) => b.pts - a.pts || byName(a.s, b.s)).slice(0, 3);
+  };
+
+  const fmtValue = (ea, r) => {
+    if (!ea || !r) return '';
+    const v = parseFloat(r.result_value);
+    const unit = (ea.unit || '').toLowerCase();
+    if (unit.startsWith('min')) return `${v.toFixed(2).replace('.', ':')} min`;
+    if (unit.startsWith('s') || ea.activity_type === 'track') return `${v.toFixed(2)} s`;
+    return `${v.toFixed(2)} m`;
+  };
+  const houseDot = h => <span className={`inline-block w-2.5 h-2.5 rounded-full ${getHouseColor(h, houseColors)}`}/>;
+  const person = s => <span className="inline-flex items-center gap-1.5">{houseDot(s.house)}<span className="font-semibold text-slate-900 dark:text-white">{s.first_name} {s.last_name}</span><span className="text-slate-400 text-xs">({s.house}{s.class ? ` · ${s.class}` : ''})</span></span>;
+
+  const rowsOut = list.map((t, i) => {
+    if (t.kind === 'house') return { t, i, status: scored.standings.length ? 'ok' : 'pending', house: scored.standings };
+    if (t.kind === 'spirit') return { t, i, status: spirit ? 'ok' : 'judged' };
+    if (t.kind === 'ludorum') { const top = ludorum(t); return { t, i, status: top.length ? (top[1] && top[1].pts === top[0].pts ? 'tie' : 'ok') : 'pending', top }; }
+    return { t, i, ...eventWinners(t) };
+  });
+  const issues = rowsOut.filter(r => ['jumpoff', 'missing', 'tie'].includes(r.status) || r.tied).length;
+  const pending = rowsOut.filter(r => r.status === 'pending' || r.status === 'judged').length;
+
+  const badge = r => {
+    if (r.status === 'jumpoff') return <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300">Jump-off needed</span>;
+    if (r.status === 'missing') return <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300">Event not found</span>;
+    if (r.status === 'pending') return <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-500 dark:bg-slate-700 dark:text-slate-300">Waiting for results</span>;
+    if (r.status === 'tie' || r.tied) return <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300">Tied</span>;
+    return null;
+  };
+
+  return (
+    <PageTransition keyProp="trophies">
+      <div className="space-y-4">
+        <div className="flex items-start justify-between gap-3 flex-wrap">
+          <div>
+            <h1 className="text-2xl font-bold text-slate-900 dark:text-white flex items-center gap-2"><Award size={24} className="text-amber-500"/> Trophies</h1>
+            <p className="text-sm text-slate-500 dark:text-slate-400">Winners from the saved results, using the same scoring as Live Standings. Refresh before the prize-giving.</p>
+          </div>
+          <div className="flex items-center gap-2 flex-wrap">
+            {events.length > 1 && (
+              <select value={selectedEventId} onChange={e => setSelectedEventId(e.target.value)} className="px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-700 dark:text-white text-sm">
+                {events.map(e => <option key={e.id} value={e.id}>{e.name}</option>)}
+              </select>
+            )}
+            <Button onClick={load} variant="secondary" disabled={isLoading}>{isLoading ? <Loader2 size={16} className="animate-spin"/> : <Radio size={16}/>} Refresh</Button>
+            <Button onClick={() => window.print()} variant="secondary"><Printer size={16}/> Print</Button>
+          </div>
+        </div>
+
+        {list.length === 0 ? (
+          <Card><p className="text-sm text-slate-500">No trophy list has been set up for your school yet.</p></Card>
+        ) : (
+          <>
+            <div className="flex flex-wrap gap-2 text-sm">
+              {loadedAt && <span className="px-3 py-1 rounded-full bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300">Updated {loadedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>}
+              {issues > 0 && <span className="px-3 py-1 rounded-full bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 font-semibold">{issues} need attention</span>}
+              {pending > 0 && <span className="px-3 py-1 rounded-full bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300">{pending} still to decide</span>}
+            </div>
+            <Card className="!p-0 overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm text-left">
+                  <thead className="bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-600">
+                    <tr>
+                      <th className="px-3 py-2 font-semibold w-12">#</th>
+                      <th className="px-3 py-2 font-semibold">Trophy</th>
+                      <th className="px-3 py-2 font-semibold">Event</th>
+                      <th className="px-3 py-2 font-semibold">Winner</th>
+                      <th className="px-3 py-2 font-semibold">Result</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-700">
+                    {rowsOut.map(r => {
+                      const t = r.t;
+                      const eventLabel = t.kind === 'house' || t.kind === 'spirit' || t.kind === 'ludorum'
+                        ? t.label
+                        : `${t.g === 'Girls' ? 'G' : 'B'} ${t.only || t.age} ${t.label || TROPHY_KIND_LABEL[t.kind]}`;
+                      return (
+                        <tr key={r.i} className={`align-top ${r.status === 'jumpoff' || r.status === 'missing' ? 'bg-amber-50/60 dark:bg-amber-900/10' : ''}`}>
+                          <td className="px-3 py-2 text-slate-400 font-mono text-xs">{t.no}</td>
+                          <td className="px-3 py-2 font-semibold text-slate-800 dark:text-slate-100">{t.name}</td>
+                          <td className="px-3 py-2 text-slate-600 dark:text-slate-300 whitespace-nowrap">{eventLabel}</td>
+                          <td className="px-3 py-2">
+                            <div className="flex flex-col gap-1">
+                              {t.kind === 'house' && r.house?.length > 0 && (
+                                <span className="inline-flex items-center gap-1.5">{houseDot(r.house[0].name)}<span className="font-semibold text-slate-900 dark:text-white">{r.house[0].name}</span>
+                                  <span className="text-slate-400 text-xs">{r.house.map(h => `${h.name} ${h.points}`).join(' · ')}</span></span>
+                              )}
+                              {t.kind === 'spirit' && (
+                                <select value={spirit} onChange={e => { setSpirit(e.target.value); try { localStorage.setItem(spiritKey, e.target.value); } catch (err) {} }}
+                                  className="w-48 px-2 py-1.5 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-700 dark:text-white text-sm">
+                                  <option value="">Judged — choose house</option>
+                                  {Object.keys(houseColors).sort().map(h => <option key={h} value={h}>{h}</option>)}
+                                </select>
+                              )}
+                              {t.kind === 'ludorum' && r.top?.map((x, k) => (
+                                <span key={x.s.id || k} className={k === 0 ? '' : 'text-xs opacity-70'}>{person(x.s)} <span className="text-xs text-slate-500">{x.pts} pts · {x.events} event{x.events !== 1 ? 's' : ''}</span></span>
+                              ))}
+                              {r.winners?.map(w => <span key={w.student_id}>{person(stuOf(w))}</span>)}
+                              <span className="flex flex-wrap gap-1.5">{badge(r)}</span>
+                              {r.note && <span className="text-xs text-slate-400">{r.note}</span>}
+                            </div>
+                          </td>
+                          <td className="px-3 py-2 whitespace-nowrap">
+                            {r.winners?.length > 0 && <span className="font-mono text-slate-700 dark:text-slate-200">{fmtValue(r.ea, r.winners[0])}</span>}
+                            {r.winners?.some(w => w.is_new_record) && <span className="ml-2 inline-flex items-center gap-1 text-xs font-bold text-amber-600 dark:text-amber-400"><Trophy size={12}/> Record</span>}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </Card>
+            <p className="text-xs text-slate-400">U13 trophies go to the best U13 in the combined U14 (Open) event; SV Awards to the best U14. Victor/Victrix Ludorum adds each U13's individual-event points (relays not counted) and shows the top three. Team Spirit is judged, so pick the house here; the choice is kept on this computer only.</p>
+          </>
+        )}
+      </div>
+    </PageTransition>
+  );
+};
+
 const LiveStandingsModule = ({ user, showToast }) => {
   const [events, setEvents]             = useState([]);
   const [houseColors, setHouseColors]   = useState({});
@@ -3583,6 +3862,7 @@ const OrganiserDashboard = ({ user, currentView, setCurrentView, showToast, onFl
   if (currentView === 'trials')    return <PageTransition keyProp="trials"><OrganiserTrialsModule user={user} showToast={showToast}/></PageTransition>;
   if (currentView === 'students')  return <PageTransition keyProp="students"><StudentDirectoryModule user={user} showToast={showToast} onNavigateToImport={() => setCurrentView('import')}/></PageTransition>;
   if (currentView === 'standings') return <PageTransition keyProp="standings"><LiveStandingsModule user={user} showToast={showToast}/></PageTransition>;
+  if (currentView === 'trophies')  return <TrophiesModule user={user} showToast={showToast}/>;
   if (currentView === 'houses')    return <PageTransition keyProp="houses"><HouseSetupModule onBack={() => setCurrentView('dashboard')} user={user} showToast={showToast}/></PageTransition>;
   if (currentView === 'records')   return <PageTransition keyProp="records"><RecordBoardModule user={user} showToast={showToast}/></PageTransition>;
   if (currentView === 'flags')      return <PageTransition keyProp="flags"><FlagsModule user={user} showToast={showToast} onCountChange={onFlagsChange}/></PageTransition>;
@@ -7806,6 +8086,7 @@ const ORGANISER_NAV_GROUPS = [
     label: 'Event day',
     items: [
       { view: 'standings', icon: Trophy,      label: 'Live standings' },
+      { view: 'trophies',  icon: Award,       label: 'Trophies'       },
       { view: 'flags',     icon: AlertCircle, label: 'Staff flags'    },
     ],
   },
@@ -7827,6 +8108,7 @@ const VIEW_TO_HASH = {
   'students':    '#/organiser/directory',
   'houses':      '#/organiser/houses',
   'standings':   '#/organiser/standings',
+  'trophies':    '#/organiser/trophies',
   'records':     '#/organiser/records',
   'flags':       '#/organiser/flags',
   'checklist':   '#/organiser/checklist',
@@ -7839,6 +8121,7 @@ const HASH_TO_NAV = {
   '#/organiser/directory': { route: 'organiser-dashboard', view: 'students'  },
   '#/organiser/houses':    { route: 'organiser-dashboard', view: 'houses'    },
   '#/organiser/standings': { route: 'organiser-dashboard', view: 'standings' },
+  '#/organiser/trophies':  { route: 'organiser-dashboard', view: 'trophies'  },
   '#/organiser/records':   { route: 'organiser-dashboard', view: 'records'   },
   '#/organiser/flags':      { route: 'organiser-dashboard', view: 'flags'      },
   '#/organiser/checklist':  { route: 'organiser-dashboard', view: 'checklist'  },
