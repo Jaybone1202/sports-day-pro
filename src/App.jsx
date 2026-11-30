@@ -4978,8 +4978,10 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
       return;
     }
     if (!(value > 0)) return;
-    if (rec && !beats(value, parseFloat(rec.record_value))) return;
-    await setFlag(true, rec ? { record_value: rec.record_value, record_holder: rec.record_holder } : null);
+    // Only beating a record that is on file counts. With no record for the event, nobody gets the
+    // +2 bonus (otherwise the first result typed in — even a slow later heat — would earn it).
+    if (!rec || !beats(value, parseFloat(rec.record_value))) return;
+    await setFlag(true, { record_value: rec.record_value, record_holder: rec.record_holder });
     await saveRecord(mine(value));
     showToast(`🏆 NEW RECORD! ${student.first_name} set a new record of ${value}!`);
   };
