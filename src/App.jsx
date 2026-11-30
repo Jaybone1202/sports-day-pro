@@ -3006,16 +3006,39 @@ const LiveStandingsModule = ({ user, showToast }) => {
         const newStandings = calculateStandings(results, activities, houseColors);
         setStandings(newStandings);
 
-        setRecentResults(results.map(r => {
+        // Relays: one row per house team (its runners listed underneath), not one per runner
+        const rows = [];
+        const relayTeams = new Map();
+        results.forEach(r => {
           const act = activities.find(a => a.id === r.event_activity_id);
-          const suffix = act?.unit || (act?.activity_type === 'track' ? 's' : 'm');
+          const relay = isRelayAct(act);
           let timeStr = '';
           try { timeStr = new Date(r.recorded_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); } catch (e) { timeStr = 'Just now'; }
           const sd = (Array.isArray(r.students) ? r.students[0] : r.students) || {};
-          const isPositionOnly = act?.activity_type === 'track' && parseFloat(r.result_value) >= 9000;
-          const metricDisplay = isPositionOnly ? `Pos ${Math.round(parseFloat(r.result_value)) - 9000}` : `${r.result_value}${suffix}`;
-          return { id: r.id, event: `${act?.age_group} ${act?.gender} ${act?.name}`, time: timeStr, winner: `${sd.first_name || 'Unknown'} ${sd.last_name || ''}`, house: sd.house || 'Unassigned', houseColor: getHouseColor(sd.house, houseColors), metric: metricDisplay, isRecord: r.is_new_record, points: r.calculated_points || 0, placing: r.placing };
-        }));
+          const v = parseFloat(r.result_value);
+          const isPositionOnly = (relay || act?.activity_type === 'track') && v >= 9000;
+          const metricDisplay = isPositionOnly ? `Pos ${Math.round(v) - 9000}`
+            : act?.activity_type === 'long_distance' ? (() => { const m = Math.floor(v); return `${m}:${((v - m) * 100).toFixed(2).padStart(5, '0')}`; })()
+            : `${r.result_value}${relay || act?.activity_type === 'track' ? 's' : (act?.unit && act.unit !== 'minutes' ? act.unit : 'm')}`;
+          const name = `${sd.first_name || 'Unknown'} ${sd.last_name || ''}`.trim();
+          const house = sd.house || 'Unassigned';
+          if (relay) {
+            const key = `${r.event_activity_id}|${house}`;
+            const team = relayTeams.get(key);
+            if (team) {
+              team.runners.push(name);
+              team.points = Math.max(team.points, r.calculated_points || 0);
+              team.isRecord = team.isRecord || r.is_new_record;
+              return;
+            }
+            const row = { id: r.id, event: `${act?.age_group} ${act?.gender} ${act?.name}`, time: timeStr, winner: `${house} relay team`, runners: [name], house, houseColor: getHouseColor(sd.house, houseColors), metric: metricDisplay, isRecord: r.is_new_record, points: r.calculated_points || 0 };
+            relayTeams.set(key, row);
+            rows.push(row);
+            return;
+          }
+          rows.push({ id: r.id, event: `${act?.age_group} ${act?.gender} ${act?.name}`, time: timeStr, winner: name, house, houseColor: getHouseColor(sd.house, houseColors), metric: metricDisplay, isRecord: r.is_new_record, points: r.calculated_points || 0, placing: r.placing });
+        });
+        setRecentResults(rows);
       } catch (e) { console.error(e); } finally { setIsLoading(false); setIsRefreshing(false); setLastRefreshed(new Date()); }
     };
     fetchLiveData();
@@ -3204,7 +3227,7 @@ const LiveStandingsModule = ({ user, showToast }) => {
                     {sorted.map((r, ri) => (
                       <tr key={r.id} style={{ borderBottom: '1px solid #e2e8f0' }}>
                         <td style={{ padding: '4px 8px', width: '36px', fontFamily: 'Arial, sans-serif', fontSize: '11px', color: '#475569', fontStyle: ri >= 3 ? 'italic' : 'normal' }}>{ordinals[ri] ?? `${ri + 1}th`}</td>
-                        <td style={{ padding: '4px 8px', fontWeight: ri < 3 ? 600 : 400 }}>{r.winner}</td>
+                        <td style={{ padding: '4px 8px', fontWeight: ri < 3 ? 600 : 400 }}>{r.winner}{r.runners && <div style={{ fontSize: '10px', fontWeight: 400, color: '#64748b' }}>{r.runners.join(', ')}</div>}</td>
                         <td style={{ padding: '4px 8px', color: '#475569', fontFamily: 'Arial, sans-serif', fontSize: '11px' }}>{r.house}</td>
                         <td style={{ padding: '4px 8px', textAlign: 'center', fontFamily: 'Arial, sans-serif', fontSize: '11px', color: '#475569' }}>+{r.points} pts</td>
                         <td style={{ padding: '4px 8px', textAlign: 'right', fontFamily: 'monospace', fontWeight: 600 }}>
@@ -3252,7 +3275,7 @@ const LiveStandingsModule = ({ user, showToast }) => {
                     {recentResults.map(r => (
                       <tr key={r.id} className="hover:bg-slate-50 dark:hover:bg-slate-700/30">
                         <td className="px-4 py-3 font-medium text-slate-900 dark:text-white">{r.event}</td>
-                        <td className="px-4 py-3 text-slate-700 dark:text-slate-300">{r.winner}</td>
+                        <td className="px-4 py-3 text-slate-700 dark:text-slate-300">{r.winner}{r.runners && <div className="text-xs text-slate-400 dark:text-slate-500 mt-0.5">{r.runners.join(', ')}</div>}</td>
                         <td className="px-4 py-3"><span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-xs font-semibold bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-300"><div className={`w-2 h-2 rounded-full ${r.houseColor}`}></div> {r.house}</span></td>
                         <td className="px-4 py-3 text-center font-bold text-blue-600 dark:text-blue-400">+{r.points}</td>
                         <td className="px-4 py-3 text-right"><span className={`font-mono font-bold px-2 py-1 rounded ${r.isRecord ? 'bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-700' : 'bg-slate-100 dark:bg-slate-700 text-slate-900 dark:text-white'}`}>{r.isRecord && <Medal size={12} className="inline mr-1 -mt-0.5 text-amber-500"/>}{r.metric}</span></td>
