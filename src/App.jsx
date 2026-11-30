@@ -5369,6 +5369,35 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
       })}
     </div>
   );
+  const flagModal = showFlagModal && (
+    <div className="fixed inset-0 bg-slate-900/70 backdrop-blur-sm flex items-center justify-center z-50 p-4">
+      <div className="bg-white dark:bg-slate-800 rounded-2xl shadow-2xl max-w-sm w-full border border-slate-200 dark:border-slate-700 p-6 space-y-4">
+        <div className="flex items-center gap-3">
+          <div className="p-2 bg-amber-100 dark:bg-amber-900/30 rounded-xl"><AlertCircle size={20} className="text-amber-600"/></div>
+          <h3 className="text-lg font-bold text-slate-900 dark:text-white">Flag an Issue</h3>
+        </div>
+        <div className="grid grid-cols-2 gap-2">
+          {[['injury','Injury'],['equipment','Equipment'],['delay','Delay'],['issue','Other Issue']].map(([val, label]) => (
+            <button key={val} onClick={() => setFlagType(val)}
+              className={`py-2.5 rounded-xl text-sm font-semibold border transition-colors ${flagType === val ? 'bg-amber-500 text-white border-amber-500' : 'bg-slate-50 dark:bg-slate-700 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-600 hover:bg-slate-100'}`}>
+              {label}
+            </button>
+          ))}
+        </div>
+        <textarea value={flagMessage} onChange={e => setFlagMessage(e.target.value)} placeholder="Describe what's happening..." rows={3}
+          className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-xl outline-none focus:ring-2 focus:ring-amber-400 resize-none text-sm dark:bg-slate-700 dark:text-white"/>
+        <div className="flex gap-3">
+          <Button variant="secondary" onClick={() => { setShowFlagModal(false); setFlagMessage(''); }} className="flex-1">Cancel</Button>
+          <button onClick={handleFlagSubmit} className="flex-1 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-semibold text-sm transition-colors">Send to Organiser</button>
+        </div>
+      </div>
+    </div>
+  );
+  const flagButton = !isTrial && (
+    <button onClick={() => setShowFlagModal(true)} className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-semibold text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-900/30 hover:bg-amber-100 dark:hover:bg-amber-900/50 border border-amber-200 dark:border-amber-700 transition-colors">
+      <AlertCircle size={15}/> Flag Issue
+    </button>
+  );
   const kickButton = sid => !isTrial && !isLocked && (
     <button onClick={() => setModalConfig({ isOpen: true, type: 'kick', payload: sid })} title="Mark DNS/DNF/DQ"
       className="p-1.5 text-slate-300 hover:text-red-500 transition-colors touch-manipulation flex-shrink-0">
@@ -5411,6 +5440,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
     return (
       <div className="space-y-4 relative">
         {kickModal}
+        {flagModal}
         <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-700 pb-4 gap-3 flex-wrap">
           <div className="flex items-center gap-3">
             <Button onClick={handleClose} variant="secondary" className="!px-3 !py-2"><ArrowLeft size={18}/></Button>
@@ -5424,6 +5454,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
           </div>
           <div className="flex items-center gap-2">
             {isLocked && <span className="text-xs text-amber-600 dark:text-amber-400 flex items-center gap-1"><Lock size={11}/> Event locked by organiser</span>}
+            {flagButton}
             {lastSavedTime && hjUnsaved.size === 0 && <span className="text-xs text-emerald-600 dark:text-emerald-400 flex items-center gap-1"><CheckCircle2 size={11}/> Saved {lastSavedTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>}
           </div>
         </div>
@@ -5557,6 +5588,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
 
     return (
       <div className="space-y-3 relative">
+        {flagModal}
         {kickModal}
         <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-700 pb-3 gap-3 flex-wrap">
           <div className="flex items-center gap-3">
@@ -5571,6 +5603,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
           <div className="flex items-center gap-3">
             <span className="text-xs text-slate-400 hidden sm:inline">Type a distance or <b>F</b> for a foul · Enter moves down</span>
             {isLocked && <span className="text-xs text-amber-600 dark:text-amber-400 flex items-center gap-1"><Lock size={11}/> Event locked by organiser</span>}
+            {flagButton}
             {lastSavedTime && attFailed.size === 0 && <span className="text-xs text-emerald-600 dark:text-emerald-400 flex items-center gap-1"><CheckCircle2 size={11}/> Saved {lastSavedTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>}
             {attFailed.size > 0 && <span className="text-xs font-bold text-red-600 flex items-center gap-1"><AlertTriangle size={12}/> {attFailed.size} not saved</span>}
           </div>
@@ -6017,10 +6050,11 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
             {/* ── DESKTOP table layout (hidden on mobile) ── */}
             <div className="hidden md:block overflow-x-auto overflow-y-auto max-h-[calc(100vh-280px)]">
               <table className="w-full text-sm text-left">
-                <thead className="bg-slate-100 dark:bg-slate-700/60 text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-600 sticky top-0 z-10">
+                {/* Opaque and above the frozen name column, so scrolled rows never cover the headings */}
+                <thead className="bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-600 sticky top-0 z-30">
                   <tr>
-                    {heatSize !== 'All' && <th className="px-3 py-1.5 font-semibold w-16 text-center sticky left-0 bg-slate-100 dark:bg-slate-700/60 z-20">Heat</th>}
-                    <SortableHeader label="Student Name" sortKey="last_name" sortConfig={sortConfig} onSort={requestSort} className="sticky left-0 bg-slate-100 dark:bg-slate-700/60 z-20"/>
+                    {heatSize !== 'All' && <th className="px-3 py-1.5 font-semibold w-16 text-center sticky left-0 bg-slate-100 dark:bg-slate-700 z-20">Heat</th>}
+                    <SortableHeader label="Student Name" sortKey="last_name" sortConfig={sortConfig} onSort={requestSort} className="sticky left-0 bg-slate-100 dark:bg-slate-700 z-20"/>
                     <SortableHeader label="Class" sortKey="class" sortConfig={sortConfig} onSort={requestSort}/>
                     {isTrial && <SortableHeader label="Age Group" sortKey="age_group" sortConfig={sortConfig} onSort={requestSort}/>}
                     <SortableHeader label="House" sortKey="house" sortConfig={sortConfig} onSort={requestSort}/>
@@ -6290,31 +6324,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
         );
       })()}
 
-      {/* Flag Issue Modal */}
-      {showFlagModal && (
-        <div className="fixed inset-0 bg-slate-900/70 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-          <div className="bg-white dark:bg-slate-800 rounded-2xl shadow-2xl max-w-sm w-full border border-slate-200 dark:border-slate-700 p-6 space-y-4">
-            <div className="flex items-center gap-3">
-              <div className="p-2 bg-amber-100 dark:bg-amber-900/30 rounded-xl"><AlertCircle size={20} className="text-amber-600"/></div>
-              <h3 className="text-lg font-bold text-slate-900 dark:text-white">Flag an Issue</h3>
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              {[['injury','Injury'],['equipment','Equipment'],['delay','Delay'],['issue','Other Issue']].map(([val, label]) => (
-                <button key={val} onClick={() => setFlagType(val)}
-                  className={`py-2.5 rounded-xl text-sm font-semibold border transition-colors ${flagType === val ? 'bg-amber-500 text-white border-amber-500' : 'bg-slate-50 dark:bg-slate-700 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-600 hover:bg-slate-100'}`}>
-                  {label}
-                </button>
-              ))}
-            </div>
-            <textarea value={flagMessage} onChange={e => setFlagMessage(e.target.value)} placeholder="Describe what's happening..." rows={3}
-              className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-xl outline-none focus:ring-2 focus:ring-amber-400 resize-none text-sm dark:bg-slate-700 dark:text-white"/>
-            <div className="flex gap-3">
-              <Button variant="secondary" onClick={() => { setShowFlagModal(false); setFlagMessage(''); }} className="flex-1">Cancel</Button>
-              <button onClick={handleFlagSubmit} className="flex-1 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-semibold text-sm transition-colors">Send to Organiser</button>
-            </div>
-          </div>
-        </div>
-      )}
+      {flagModal}
 
       {/* All-done banner */}
       {heatSize !== 'All' && savedHeats.size === heatKeys.length && heatKeys.length > 0 && (
