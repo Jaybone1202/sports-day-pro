@@ -5282,16 +5282,26 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
   };
   // Moving a runner to position r gives them a time that produces r: halfway between the runners
   // either side, 1 second ahead of the leader for 1st, or 1 second behind the last for last place.
+  // Seconds for finishing position r among the other times (sorted, in seconds), or an error when two of
+  // them are tied (or 0.01 s apart) exactly where the athlete would have to go
+  const timeForPosition = (others, r) => {
+    if (r === 1) return { target: others[0] - 1 > 0 ? others[0] - 1 : others[0] / 2 };
+    if (r > others.length) return { target: others[others.length - 1] + 1 };
+    const lo = others[r - 2], hi = others[r - 1];
+    const mid = Math.round((lo + hi) / 2 * 100) / 100;
+    if (mid > lo && mid < hi) return { target: mid };
+    const n = others.filter(v => v === lo).length;
+    return { error: lo === hi
+      ? `Position ${r} isn't available: ${n} ${isRelayActivity ? 'teams' : 'runners'} are tied ahead of it, so the next place is ${others.findIndex(v => v === lo) + n + 1}. Type the time instead.`
+      : `No room for position ${r}: the times either side are only 0.01 s apart. Type the time instead.` };
+  };
   const handleRankChange = (sid, rankStr) => {
     const r = parseInt(rankStr, 10);
     if (!r || r < 1) return;
     const others = raceGroupOf(sid).filter(s => s.id !== sid).map(s => toSec(scores[s.id])).filter(v => v != null).sort((a, b) => a - b);
     if (others.length === 0) { showToast('Enter at least one other time in this race first, then set positions.', 'error'); return; }
-    let target;
-    if (r === 1) target = others[0] - 1;
-    else if (r > others.length) target = others[others.length - 1] + 1;
-    else target = (others[r - 2] + others[r - 1]) / 2;
-    if (target <= 0) target = others[0] / 2;
+    const { target, error } = timeForPosition(others, r);
+    if (error) { showToast(error, 'error'); return; }
     setScores(prev => ({ ...prev, [sid]: String(fromSec(target)) }));
     setAdjustedIds(prev => new Set(prev).add(sid));
     setIsDirty(true);
@@ -5941,8 +5951,8 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
       const r = parseInt(rStr, 10); if (!r) return;
       const others = teams.filter(o => o !== t).map(teamSec).filter(v => v != null).sort((a, b) => a - b);
       if (others.length === 0) { setTeam(t, String(HYBRID_POSITION_OFFSET + r), true); return; }
-      let target = r === 1 ? others[0] - 1 : r > others.length ? others[others.length - 1] + 1 : (others[r - 2] + others[r - 1]) / 2;
-      if (target <= 0) target = others[0] / 2;
+      const { target, error } = timeForPosition(others, r);
+      if (error) { showToast(error, 'error'); return; }
       setTeam(t, String(Math.round(target * 1000) / 1000), true);
     };
     const teamPointsId = t => (t.runners.find(s => pointsBySid[s.id]) || {}).id;
@@ -6411,7 +6421,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                   </span>
                 ) : currentRecord ? (
                   <span className="text-amber-600 dark:text-amber-400 font-bold bg-amber-50 dark:bg-amber-900/30 px-2 py-0.5 rounded border border-amber-200 dark:border-amber-700 shadow-sm flex items-center gap-2 group/rec">
-                    <span>🏆 Record: {currentRecord.record_value}{isTrack?'s':'m'}{currentRecord.record_holder ? ` (${currentRecord.record_holder})` : ''}</span>
+                    <span>🏆 Record: {isMinSec ? (() => { const v = parseFloat(currentRecord.record_value), m = Math.floor(v); return `${m}:${((v - m) * 100).toFixed(2).padStart(5, '0')}`; })() : `${currentRecord.record_value}${isTrack ? 's' : 'm'}`}{currentRecord.record_holder ? ` (${currentRecord.record_holder})` : ''}</span>
                     <button onClick={() => { setEditableRecord({ value: currentRecord.record_value, holder: currentRecord.record_holder }); setIsEditingRecord(true); }} className="opacity-0 group-hover/rec:opacity-100 transition-opacity text-amber-500 hover:text-amber-700"><Edit size={12}/></button>
                   </span>
                 ) : (
