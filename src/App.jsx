@@ -1422,13 +1422,17 @@ const EventSetupModule = ({ onBack, user, showToast, embedded }) => {
         if (updErr) throw updErr;
       }
 
-      const recordsToInsert = activities.filter(a => a.recordValue && a.recordHolder).map(a => ({
+      // A record needs only a value; the holder's name is optional (often unknown for old records)
+      const recordsToInsert = activities.filter(a => parseFloat(String(a.recordValue ?? '').replace(',', '.')) > 0).map(a => ({
         school_id: user.school_id, activity_name: a.name.trim(),
         age_group: a.ageGroup.replace(/[\s/\\-]/g, ''), gender: a.gender,
-        record_value: parseFloat(a.recordValue), record_holder: a.recordHolder,
+        record_value: parseFloat(String(a.recordValue).replace(',', '.')), record_holder: (a.recordHolder || '').trim(),
       }));
       if (recordsToInsert.length > 0) {
-        await supabase.from('event_records').upsert(recordsToInsert, { onConflict: 'school_id, activity_name, age_group, gender' });
+        const { error: recErr } = await supabase.from('event_records').upsert(recordsToInsert, { onConflict: 'school_id, activity_name, age_group, gender' });
+        if (recErr) throw recErr;
+        const { data: freshRecs } = await supabase.from('event_records').select('*').eq('school_id', user.school_id);
+        if (freshRecs) setSchoolRecords(freshRecs);
       }
 
       showToast('Event saved successfully!');
@@ -4964,7 +4968,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
         await setFlag(false, null);
         if (iHoldIt) {
           await saveRecord(prev ? { ...recordKey, ...prev } : null);
-          showToast(prev ? `Record undone — back to ${prev.record_value} (${prev.record_holder})` : 'Record undone — no record for this event now', 'warning');
+          showToast(prev ? `Record undone — back to ${prev.record_value}${prev.record_holder ? ` (${prev.record_holder})` : ''}` : 'Record undone — no record for this event now', 'warning');
         }
         return;
       }
@@ -5086,8 +5090,8 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
   };
 
   const handleManualRecordUpdate = async () => {
-    if (!editableRecord.value || !editableRecord.holder) return;
-    const payload = { school_id: user.school_id, activity_name: activity.name.trim(), age_group: (activity.ageGroup||'').replace(/[\s/\\-]/g,''), gender: activity.gender, record_value: parseFloat(editableRecord.value), record_holder: editableRecord.holder };
+    if (!(parseFloat(editableRecord.value) > 0)) return;
+    const payload = { school_id: user.school_id, activity_name: activity.name.trim(), age_group: (activity.ageGroup||'').replace(/[\s/\\-]/g,''), gender: activity.gender, record_value: parseFloat(editableRecord.value), record_holder: (editableRecord.holder || '').trim() };
     try {
       const { error } = await supabase.from('event_records').upsert(payload, { onConflict: 'school_id, activity_name, age_group, gender' });
       if (error) throw error;
@@ -5450,7 +5454,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
               <h2 className="text-xl font-bold text-slate-900 dark:text-white">{activity.name}</h2>
               <p className="text-sm text-slate-500 dark:text-slate-400">
                 {activity.ageGroup} {activity.gender} · HIGH JUMP
-                {currentRecord && <span className="ml-2 text-amber-600 dark:text-amber-400">Record {currentRecord.record_value}m ({currentRecord.record_holder})</span>}
+                {currentRecord && <span className="ml-2 text-amber-600 dark:text-amber-400">Record {currentRecord.record_value}m{currentRecord.record_holder ? ` (${currentRecord.record_holder})` : ''}</span>}
               </p>
             </div>
           </div>
@@ -5598,7 +5602,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
             <div>
               <h2 className="text-xl font-bold text-slate-900 dark:text-white">{activity.name}</h2>
               <p className="text-sm text-slate-500 dark:text-slate-400">{activity.ageGroup} {activity.gender} · best of {max} · {attUnit}
-                {currentRecord && <span className="ml-2 text-amber-600 dark:text-amber-400">Record {currentRecord.record_value}{attUnit} ({currentRecord.record_holder})</span>}
+                {currentRecord && <span className="ml-2 text-amber-600 dark:text-amber-400">Record {currentRecord.record_value}{attUnit}{currentRecord.record_holder ? ` (${currentRecord.record_holder})` : ''}</span>}
               </p>
             </div>
           </div>
@@ -5727,7 +5731,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                   </span>
                 ) : currentRecord ? (
                   <span className="text-amber-600 dark:text-amber-400 font-bold bg-amber-50 dark:bg-amber-900/30 px-2 py-0.5 rounded border border-amber-200 dark:border-amber-700 shadow-sm flex items-center gap-2 group/rec">
-                    <span>🏆 Record: {currentRecord.record_value}{isTrack?'s':'m'} ({currentRecord.record_holder})</span>
+                    <span>🏆 Record: {currentRecord.record_value}{isTrack?'s':'m'}{currentRecord.record_holder ? ` (${currentRecord.record_holder})` : ''}</span>
                     <button onClick={() => { setEditableRecord({ value: currentRecord.record_value, holder: currentRecord.record_holder }); setIsEditingRecord(true); }} className="opacity-0 group-hover/rec:opacity-100 transition-opacity text-amber-500 hover:text-amber-700"><Edit size={12}/></button>
                   </span>
                 ) : (
