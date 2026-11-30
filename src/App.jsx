@@ -2791,16 +2791,19 @@ const TrophiesModule = ({ user, showToast }) => {
     return { rows: copy, standings };
   }, [results, activities, houseColors]);
 
-  const findEvent = t => activities.filter(ea => trophyKindOf(ea) === t.kind && normAg(ea.age_group) === t.age && genderKey(ea.gender) === t.g);
+  // normAg lowercases ("u14"), so compare lowercase
+  const agIs = (ag, want) => normAg(ag) === String(want || '').toLowerCase();
+  const findEvent = t => activities.filter(ea => trophyKindOf(ea) === t.kind && agIs(ea.age_group, t.age) && genderKey(ea.gender) === t.g);
 
-  // Winner(s) of one event: place 1 by the scoring rules, among the given age group when only is set.
+  // Winner(s) of one event: place 1 by the scoring rules. U13 cups: the best U13 in the combined event.
+  // SV Award (only U14): the outright winner of the event, and only if that winner is a U14.
   // Sprints use the championship heat (heat 1).
   const eventWinners = t => {
     const eas = findEvent(t);
     if (eas.length === 0) return { status: 'missing', note: 'No matching event in this sports day' };
     const ea = eas[0];
     let rows = results.filter(r => r.event_activity_id === ea.id && parseFloat(r.result_value) > 0 && parseFloat(r.result_value) < 9000);
-    if (t.only) rows = rows.filter(r => normAg(stuOf(r).age_group) === t.only);
+    if (t.only === 'U13') rows = rows.filter(r => agIs(stuOf(r).age_group, 'U13'));
     let note = eas.length > 1 ? `More than one matching event — using ${ea.name}` : '';
     if (t.kind === 'sprint') {
       const champ = rows.filter(r => !(r.heat > 1));
@@ -2809,7 +2812,15 @@ const TrophiesModule = ({ user, showToast }) => {
     }
     if (rows.length === 0) return { status: 'pending', ea, note: note || 'No results yet' };
     const ranked = scoreActivityResults(ea, rows.map(r => ({ ...r, heat: null })));
-    const winners = ranked.filter(r => r.place === 1);
+    let winners = ranked.filter(r => r.place === 1);
+    if (t.only === 'U14') {
+      const u14 = winners.filter(w => agIs(stuOf(w).age_group, 'U14'));
+      if (u14.length === 0) {
+        const w = winners[0] && stuOf(winners[0]);
+        return { status: winners.some(x => x.needs_jumpoff) ? 'jumpoff' : 'na', ea, note: w ? `N/A — won outright by a U13 (${w.first_name} ${w.last_name})` : 'N/A' };
+      }
+      winners = u14;
+    }
     return { status: winners.some(w => w.needs_jumpoff) ? 'jumpoff' : 'ok', ea, winners, note, tied: winners.length > 1 };
   };
 
@@ -2819,7 +2830,7 @@ const TrophiesModule = ({ user, showToast }) => {
       const ea = activities.find(a => a.id === r.event_activity_id);
       if (!ea || isRelayEaOf(ea)) return;
       const s = stuOf(r);
-      if (normAg(s.age_group) !== t.only || genderKey(s.gender) !== t.g) return;
+      if (!agIs(s.age_group, t.only) || genderKey(s.gender) !== t.g) return;
       tally[r.student_id] = tally[r.student_id] || { s, pts: 0, events: 0 };
       tally[r.student_id].pts += r.calculated_points || 0;
       tally[r.student_id].events += 1;
@@ -2850,6 +2861,7 @@ const TrophiesModule = ({ user, showToast }) => {
   const badge = r => {
     if (r.status === 'jumpoff') return <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300">Jump-off needed</span>;
     if (r.status === 'missing') return <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300">Event not found</span>;
+    if (r.status === 'na') return <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-500 dark:bg-slate-700 dark:text-slate-300">Not awarded</span>;
     if (r.status === 'pending') return <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-500 dark:bg-slate-700 dark:text-slate-300">Waiting for results</span>;
     if (r.status === 'tie' || r.tied) return <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300">Tied</span>;
     return null;
@@ -2938,7 +2950,7 @@ const TrophiesModule = ({ user, showToast }) => {
                 </table>
               </div>
             </Card>
-            <p className="text-xs text-slate-400">U13 trophies go to the best U13 in the combined U14 (Open) event; SV Awards to the best U14. Victor/Victrix Ludorum adds each U13's individual-event points (relays not counted) and shows the top three. Team Spirit is judged, so pick the house here; the choice is kept on this computer only.</p>
+            <p className="text-xs text-slate-400">U13 trophies always go to the best U13 in the combined U14 (Open) event. An SV Award is only given when a U14 wins the event outright. Victor/Victrix Ludorum adds each U13's individual-event points (relays not counted) and shows the top three. Team Spirit is judged, so pick the house here; the choice is kept on this computer only.</p>
           </>
         )}
       </div>
