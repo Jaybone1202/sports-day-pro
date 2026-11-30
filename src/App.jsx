@@ -5116,7 +5116,15 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
         }
         if (existing && existing.length > 0) {
           const loaded = {};
-          existing.forEach(r => { loaded[r.student_id] = r.result_value; });
+          // Sprints: a saved position-only result (9000 + place) reopens as a position, not as a "time" of 9001
+          const posLoaded = {};
+          const sprintPositions = activity.type === 'track' && activity.scoringType !== 'placing' && !isRelayAct({ activity_type: activity.type, name: activity.name });
+          existing.forEach(r => {
+            const v = parseFloat(r.result_value);
+            if (sprintPositions && v >= 9000) posLoaded[r.student_id] = Math.round(v - 9000);
+            else loaded[r.student_id] = r.result_value;
+          });
+          if (!isRefresh) setPositionOverrides(posLoaded);
           if (!isRefresh) {
             // Check for a localStorage backup with unsaved scores (backup overrides DB for unsaved entries)
             try {
@@ -5316,6 +5324,37 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
         <option value="">Pos</option>
         {Array.from({ length: groupSize }, (_, i) => <option key={i + 1} value={i + 1}>{i + 1}</option>)}
       </select>
+    );
+  };
+
+  // Position only (no time), and placing events: one dropdown per athlete. Two athletes in the same race
+  // with the same position are shown in amber so the clash is easy to spot.
+  const ordinal = n => (n === 1 ? '1st' : n === 2 ? '2nd' : n === 3 ? '3rd' : `${n}th`);
+  const renderPositionOnly = (student, size = 'md') => {
+    const posOf = s => (isPlacingMode ? (parseInt(scores[s.id], 10) || null) : (positionOverrides[s.id] ?? null));
+    const pos = posOf(student);
+    const group = raceGroupOf(student.id);
+    const tied = pos != null && group.some(s => s.id !== student.id && posOf(s) === pos);
+    const setPos = v => {
+      if (isPlacingMode) handleScoreChange(student.id, v ?? '');
+      else { setPositionOverrides(prev => ({ ...prev, [student.id]: v })); setIsDirty(true); }
+    };
+    return (
+      <div className="flex items-center justify-end gap-1.5">
+        {tied && <span className="text-xs font-bold text-amber-600 dark:text-amber-400" title="Another athlete in this race has the same position">tie</span>}
+        <select value={pos ?? ''} disabled={isLocked} onChange={e => setPos(e.target.value ? parseInt(e.target.value, 10) : null)}
+          title={tied ? 'Another athlete in this race has the same position' : 'Finishing position (no time)'}
+          className={`${size === 'sm' ? 'w-20 py-3 text-sm' : 'w-24 py-2 text-base'} px-2 border rounded-xl font-bold outline-none focus:ring-2 focus:ring-sky-400 ${tied ? 'border-amber-400 bg-amber-50 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300 dark:border-amber-600' : pos ? 'border-sky-300 bg-sky-50 text-sky-700 dark:bg-sky-900/30 dark:text-sky-300 dark:border-sky-700' : 'border-slate-200 bg-slate-50 text-slate-500 dark:bg-slate-700 dark:text-slate-300 dark:border-slate-600'}`}>
+          <option value="">Pos</option>
+          {Array.from({ length: Math.max(group.length, 6) }, (_, i) => <option key={i + 1} value={i + 1}>{ordinal(i + 1)}</option>)}
+        </select>
+        {isHybridTrack && (
+          <button onClick={() => togglePositionMode(student.id)} title="Enter a time instead" disabled={isLocked}
+            className="p-1.5 rounded-lg text-slate-300 hover:text-sky-500 hover:bg-sky-50 dark:hover:bg-sky-900/20 transition-colors touch-manipulation">
+            <Timer size={14}/>
+          </button>
+        )}
+      </div>
     );
   };
 
@@ -6687,30 +6726,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                               </div>
                             );
                           })() : isPlacingMode || positionOverrides[student.id] !== undefined ? (
-                            <div className="flex flex-col items-end gap-1">
-                              <div className="flex gap-1 flex-wrap justify-end max-w-[180px]">
-                                {['1st','2nd','3rd','4th','5th','6th'].map((label, idx) => {
-                                  const val = idx + 1;
-                                  const isSelected = isPlacingMode ? scores[student.id] == val : positionOverrides[student.id] === val;
-                                  return (
-                                    <button key={label} onClick={() => {
-                                      if (isPlacingMode) { handleScoreChange(student.id, val); }
-                                      else { setPositionOverrides(prev => ({ ...prev, [student.id]: val })); setIsDirty(true); }
-                                    }}
-                                      className={`px-2 py-1.5 rounded-lg text-xs font-bold transition-colors touch-manipulation ${isSelected ? 'bg-sky-500 text-white shadow-sm' : 'bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300'}`}>
-                                      {label}
-                                    </button>
-                                  );
-                                })}
-                                {(isPlacingMode ? scores[student.id] : positionOverrides[student.id] !== null) && (
-                                  <button onClick={() => {
-                                    if (isPlacingMode) handleScoreChange(student.id, '');
-                                    else togglePositionMode(student.id);
-                                  }} className="px-1.5 py-1.5 rounded-lg text-xs text-red-400 hover:bg-red-50 touch-manipulation">✕</button>
-                                )}
-                              </div>
-                              {isHybridTrack && <span className="text-[10px] text-slate-400">position only — no time recorded</span>}
-                            </div>
+                            renderPositionOnly(student, 'sm')
                           ) : (
                             <div className="flex items-center gap-1">
                               {isTimedRace && renderRankSelect(student, 'sm')}
@@ -6902,30 +6918,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                                   })() : null}
                                 {(!isTrial || tScoringMode === 'standard') && <td className="px-3 py-1.5 text-right">
                                   {isPlacingMode || positionOverrides[student.id] !== undefined ? (
-                                    <div className="flex flex-col items-end gap-1">
-                                      <div className="flex gap-1.5 flex-wrap justify-end">
-                                        {['1st','2nd','3rd','4th','5th','6th'].map((label, idx) => {
-                                          const val = idx + 1;
-                                          const isSelected = isPlacingMode ? scores[student.id] == val : positionOverrides[student.id] === val;
-                                          return (
-                                            <button key={label} onClick={() => {
-                                              if (isPlacingMode) { handleScoreChange(student.id, val); }
-                                              else { setPositionOverrides(prev => ({ ...prev, [student.id]: val })); setIsDirty(true); }
-                                            }}
-                                              className={`px-3 py-2 rounded-lg text-sm font-bold transition-colors touch-manipulation ${isSelected ? 'bg-sky-500 text-white shadow-sm' : 'bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-600'}`}>
-                                              {label}
-                                            </button>
-                                          );
-                                        })}
-                                        {(isPlacingMode ? scores[student.id] : positionOverrides[student.id] !== null) && (
-                                          <button onClick={() => {
-                                            if (isPlacingMode) handleScoreChange(student.id, '');
-                                            else togglePositionMode(student.id);
-                                          }} className="px-2 py-2 rounded-lg text-sm text-red-400 hover:bg-red-50 touch-manipulation">✕</button>
-                                        )}
-                                      </div>
-                                      {isHybridTrack && <span className="text-[10px] text-slate-400">position only</span>}
-                                    </div>
+                                    renderPositionOnly(student)
                                   ) : (
                                     <div className="flex items-center justify-end gap-2">
                                       {savedStudentIds.has(student.id) && positionOverrides[student.id] === undefined && (
