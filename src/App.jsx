@@ -348,33 +348,72 @@ const calculateStandings = (results, activities, houseColors) => {
     .sort((a, b) => b.points - a.points);
 };
 
-// Points for one event's saved results (act needs activity_type and higher_is_better).
-// Sorts actResults best first and sets calculated_points on each; used by the standings and
-// by the Points column on the staff entry screens, so both always agree.
+// Points for one event's saved results (act needs activity_type, higher_is_better and name).
+// Sorts actResults best first and sets calculated_points on each; used by the standings and by the
+// Points column on the staff entry screens, so both always agree. Rules (2026, matching 2025's sheets):
+//  • 1st–6th score 7-5-4-3-2-1; 7th and lower score 0. Sprint heats after heat 1 score 1 each.
+//  • Relays: one result per house team (its best time), scored 7 / 5 / 3.
+//  • Long jump / shot put ties go to the next-best attempt, then the third. High jump ties go to count-back
+//    (fails at best height, then total fails); still tied = jump-off (needs_jumpoff).
+//  • Athletes still exactly tied share the place: both get its full points, the next is placed after them.
+//  • +2 on every result flagged as beating the record from before the event (is_new_record).
+const RELAY_POINTS = [7, 5, 3];
+const isRelayAct = act => act?.activity_type === 'relay' || /relay/i.test(act?.name || '');
 const scoreActivityResults = (act, actResults) => {
-  // Times (track, middle distance, relays) and placings rank lowest-first; distances highest-first
-  const lowerIsBetter = ['track', 'long_distance', 'relay', 'placing'].includes(act.activity_type) || act.higher_is_better === false;
+  const relay = isRelayAct(act);
+  const lowerIsBetter = relay || ['track', 'long_distance', 'relay', 'placing'].includes(act.activity_type) || act.higher_is_better === false;
   const val = r => parseFloat(r.result_value);
   // High jump results carry their attempts, so equal heights are split by count-back
   const hj = new Map(actResults.filter(r => r.attempts_json?.heights).map(r => [r, hjStats(r.attempts_json.heights)]));
-  // Still tied: surname, then first name (same rule as the Athletes List), then id so the order never varies
+  // Long jump / shot put results carry every attempt, so equal bests are split by the next-best attempt
+  const atts = new Map(actResults.filter(r => Array.isArray(r.attempts_json?.attempts))
+    .map(r => [r, r.attempts_json.attempts.map(Number).filter(v => isFinite(v) && v > 0).sort((x, y) => y - x)]));
+  const byAttempts = (a, b) => {
+    const x = atts.get(a), y = atts.get(b);
+    for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = (y[i] ?? -1) - (x[i] ?? -1); if (d) return d; }
+    return 0;
+  };
+  // 0 = a genuine tie
+  const perf = (a, b) => (lowerIsBetter ? val(a) - val(b) : val(b) - val(a))
+    || (hj.has(a) && hj.has(b) ? hjCompare(hj.get(a), hj.get(b)) : 0)
+    || (!lowerIsBetter && atts.has(a) && atts.has(b) ? byAttempts(a, b) : 0);
+  // Display order inside a tie: surname, first name, then id so the order never varies
   const st = r => (Array.isArray(r.students) ? r.students[0] : r.students) || {};
   const nameKey = r => `${(st(r).last_name || '').trim().toLowerCase()}|${(st(r).first_name || '').trim().toLowerCase()}`;
-  actResults.sort((a, b) => (lowerIsBetter ? val(a) - val(b) : val(b) - val(a))
-    || (hj.has(a) && hj.has(b) ? hjCompare(hj.get(a), hj.get(b)) : 0)
-    || nameKey(a).localeCompare(nameKey(b))
-    || String(a.student_id).localeCompare(String(b.student_id)));
+  actResults.sort((a, b) => perf(a, b) || nameKey(a).localeCompare(nameKey(b)) || String(a.student_id).localeCompare(String(b.student_id)));
 
-  // Sprints: only the championship heat (heat 1, or results saved without a heat) is placed 7-5-4-3-2-1;
-  // every runner in a later heat gets 1 point regardless of time
-  let place = 0;
-  actResults.forEach(res => {
-    const laterHeat = act.activity_type === 'track' && res.heat > 1;
-    let pts = laterHeat ? 1 : (place < POINTS_MAP.length ? POINTS_MAP[place] : 1);
-    if (!laterHeat) place++;
-    if (res.is_new_record) pts += RECORD_BONUS_POINTS;
-    res.calculated_points = pts;
+  // Relays: the first (best) row of each house is the team; teammates carry the team's points for display only
+  const teamOf = r => (st(r).house || r.student_id);
+  const leaders = [];
+  const leaderOf = new Map();
+  actResults.forEach(r => {
+    if (!relay) { leaders.push(r); return; }
+    const t = teamOf(r);
+    if (!leaderOf.has(t)) { leaderOf.set(t, r); leaders.push(r); }
   });
+  const table = relay ? RELAY_POINTS : POINTS_MAP;
+
+  let place = 0;              // championship places used so far
+  let prev = null;            // previous championship entry, for ties
+  leaders.forEach(res => {
+    const laterHeat = !relay && act.activity_type === 'track' && res.heat > 1;
+    res.needs_jumpoff = false;
+    let pts;
+    if (laterHeat) pts = 1;
+    else {
+      const tied = prev && perf(prev, res) === 0;
+      res.place = tied ? prev.place : place + 1;
+      pts = table[res.place - 1] ?? 0;
+      if (tied && hj.has(res) && pts > 0) { res.needs_jumpoff = true; prev.needs_jumpoff = true; }
+      place++;
+      prev = res;
+    }
+    const record = relay ? actResults.some(r => teamOf(r) === teamOf(res) && r.is_new_record) : res.is_new_record;
+    if (record) pts += RECORD_BONUS_POINTS;
+    res.calculated_points = pts;
+    res.team_points = pts;
+  });
+  if (relay) actResults.forEach(r => { const l = leaderOf.get(teamOf(r)); if (l !== r) { r.calculated_points = 0; r.team_points = l.team_points; r.place = l.place; } });
   return actResults;
 };
 
@@ -4949,11 +4988,12 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
     );
   };
 
-  // School records during the event. Breaking a record stores the record it replaced (record_prev) on the
-  // breaker's result, so if that result is undone or edited below it, the old record comes back and the
-  // +2 bonus is removed. value null = no eligible result (none left, or an adjusted time).
+  // School records during the event. Every result that beats the record from BEFORE the event is flagged
+  // (is_new_record, +2) and stores that original record in record_prev. The best of them holds the record;
+  // if they are all undone, the original record comes back. Adjusted times and placings never count.
   const recordKey = { school_id: user.school_id, activity_name: activity.name.trim(), age_group: (activity.ageGroup||'').replace(/[\s/\\-]/g,''), gender: activity.gender };
-  const holderLabel = s => `${s.first_name} ${s.last_name} (${s.house})`;
+  const isRelayActivity = isRelayAct({ activity_type: activity.type, name: activity.name });
+  const holderLabel = s => isRelayActivity ? `${s.house} relay team` : `${s.first_name} ${s.last_name} (${s.house})`;
   const saveRecord = async rec => {
     if (rec) {
       const { error } = await supabase.from('event_records').upsert(rec, { onConflict: 'school_id, activity_name, age_group, gender' });
@@ -4966,51 +5006,49 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
     setCurrentRecord(rec);
     if (refreshRecords) refreshRecords();
   };
-  const reconcileRecord = async (sid, value, lowerIsBetter, row) => {
-    const student = studentRoster.find(s => s.id === sid);
-    if (!student) return;
-    if (row === undefined) {
-      const { data, error } = await supabase.from('event_results').select('is_new_record, record_prev')
-        .eq('event_activity_id', activity.id).eq('student_id', sid).maybeSingle();
-      if (error) throw error;
-      row = data;
-    }
+  const syncEventRecords = async () => {
+    if (isTrial || activity.scoringType === 'placing') return;
+    const lowerIsBetter = isRelayActivity || ['track', 'long_distance', 'relay'].includes(activity.type) || activity.higherIsBetter === false;
     const beats = (a, b) => lowerIsBetter ? a < b : a > b;
-    const rec = recordRef.current;
-    const iHoldIt = !!rec && rec.record_holder === holderLabel(student);
-    const setFlag = async (flag, prev) => {
-      const { error } = await supabase.from('event_results').update({ is_new_record: flag, record_prev: prev })
-        .eq('event_activity_id', activity.id).eq('student_id', sid);
-      if (error) throw error;
-    };
-    const mine = v => ({ ...recordKey, record_value: v, record_holder: holderLabel(student) });
-
-    if (row?.is_new_record) {
-      const prev = row.record_prev; // { record_value, record_holder }, or null when there was no record before
-      if (!(value > 0) || (prev && !beats(value, parseFloat(prev.record_value)))) {
-        await setFlag(false, null);
-        if (iHoldIt) {
-          await saveRecord(prev ? { ...recordKey, ...prev } : null);
-          showToast(prev ? `Record undone — back to ${prev.record_value}${prev.record_holder ? ` (${prev.record_holder})` : ''}` : 'Record undone — no record for this event now', 'warning');
-        }
-        return;
-      }
-      if (iHoldIt) {
-        if (parseFloat(rec.record_value) !== value) await saveRecord(mine(value));
-      } else if (rec && beats(value, parseFloat(rec.record_value))) {
-        await setFlag(true, { record_value: rec.record_value, record_holder: rec.record_holder });
-        await saveRecord(mine(value));
-        showToast(`🏆 NEW RECORD! ${student.first_name} set a new record of ${value}!`);
-      }
-      return;
+    const { data: rows, error } = await supabase.from('event_results')
+      .select('student_id, result_value, is_adjusted, is_new_record, record_prev').eq('event_activity_id', activity.id);
+    if (error) throw error;
+    // The record from before the event: what the breakers stored (the least impressive, if they differ), else the one on file
+    const prevs = (rows || []).filter(r => r.is_new_record && r.record_prev?.record_value != null).map(r => r.record_prev);
+    const cur = recordRef.current;
+    const baseline = prevs.length
+      ? prevs.reduce((w, p) => beats(parseFloat(w.record_value), parseFloat(p.record_value)) ? p : w)
+      : (cur && parseFloat(cur.record_value) > 0 ? { record_value: cur.record_value, record_holder: cur.record_holder || '' } : null);
+    const base = baseline ? parseFloat(baseline.record_value) : null;
+    const eligible = base == null ? [] : (rows || []).filter(r => !r.is_adjusted && parseFloat(r.result_value) > 0 && parseFloat(r.result_value) < 9000 && beats(parseFloat(r.result_value), base));
+    const elig = new Set(eligible.map(r => r.student_id));
+    const toFlag = (rows || []).filter(r => elig.has(r.student_id) && (!r.is_new_record || parseFloat(r.record_prev?.record_value) !== base)).map(r => r.student_id);
+    const toClear = (rows || []).filter(r => !elig.has(r.student_id) && r.is_new_record).map(r => r.student_id);
+    if (toFlag.length) {
+      const { error: e1 } = await supabase.from('event_results').update({ is_new_record: true, record_prev: { record_value: baseline.record_value, record_holder: baseline.record_holder || '' } })
+        .eq('event_activity_id', activity.id).in('student_id', toFlag);
+      if (e1) throw e1;
     }
-    if (!(value > 0)) return;
-    // Only beating a record that is on file counts. With no record for the event, nobody gets the
-    // +2 bonus (otherwise the first result typed in — even a slow later heat — would earn it).
-    if (!rec || !beats(value, parseFloat(rec.record_value))) return;
-    await setFlag(true, { record_value: rec.record_value, record_holder: rec.record_holder });
-    await saveRecord(mine(value));
-    showToast(`🏆 NEW RECORD! ${student.first_name} set a new record of ${value}!`);
+    if (toClear.length) {
+      const { error: e2 } = await supabase.from('event_results').update({ is_new_record: false, record_prev: null })
+        .eq('event_activity_id', activity.id).in('student_id', toClear);
+      if (e2) throw e2;
+    }
+    if (eligible.length) {
+      const best = [...eligible].sort((a, b) => lowerIsBetter ? a.result_value - b.result_value : b.result_value - a.result_value)[0];
+      let s = studentRoster.find(x => x.id === best.student_id);
+      if (!s) { const { data } = await supabase.from('students').select('first_name, last_name, house').eq('id', best.student_id).maybeSingle(); s = data || { first_name: '?', last_name: '', house: '' }; }
+      const v = parseFloat(best.result_value);
+      const holder = holderLabel(s);
+      if (!cur || parseFloat(cur.record_value) !== v || cur.record_holder !== holder) {
+        const isBetter = !cur || beats(v, parseFloat(cur.record_value));
+        await saveRecord({ ...recordKey, record_value: v, record_holder: holder });
+        if (isBetter) showToast(`🏆 NEW RECORD! ${isRelayActivity ? `${s.house} relay team` : s.first_name} set a new record of ${v}!`);
+      }
+    } else if (baseline && cur && (parseFloat(cur.record_value) !== base || (cur.record_holder || '') !== (baseline.record_holder || ''))) {
+      await saveRecord({ ...recordKey, record_value: base, record_holder: baseline.record_holder || '' });
+      showToast(`Record undone — back to ${base}${baseline.record_holder ? ` (${baseline.record_holder})` : ''}`, 'warning');
+    }
   };
 
   // --- HIGH JUMP (sports day) ---
@@ -5019,15 +5057,15 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
     const st = hjStats(marks);
     try {
       if (!Object.values(marks).some(m => m)) {
-        await reconcileRecord(sid, null, false);
         const { error } = await supabase.from('event_results').delete().eq('event_activity_id', activity.id).eq('student_id', sid);
         if (error) throw error;
+        await syncEventRecords();
       } else {
         const { error } = await supabase.from('event_results').upsert(
           { event_activity_id: activity.id, student_id: sid, result_value: st.best ?? 0, attempts_json: { heights: marks }, recorded_by: user.id },
           { onConflict: 'event_activity_id,student_id' });
         if (error) throw error;
-        await reconcileRecord(sid, st.best, false);
+        await syncEventRecords();
       }
       setHjUnsaved(prev => { if (!prev.has(sid)) return prev; const n = new Set(prev); n.delete(sid); return n; });
       setLastSavedTime(new Date());
@@ -5038,7 +5076,8 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
     }
   };
   // action: 'o' clear, 'x' fail, '-' pass, 'undo' remove the last entry at this height
-  const hjTap = (sid, action) => {
+  // jumpOff: a tied athlete gets one attempt at a height between the tied height and the one they failed
+  const hjTap = (sid, action, jumpOff = false) => {
     if (!hjActive || isLocked) return;
     const marks = { ...(hjMarks[sid] || {}) };
     const cur = marks[hjActive] || '';
@@ -5049,7 +5088,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
       if (cur) return;
       marks[hjActive] = '-';
     } else {
-      if (cur === '-' || cur.endsWith('o') || cur.length >= 3 || hjStats(hjMarks[sid] || {}).out) return;
+      if (cur === '-' || cur.endsWith('o') || cur.length >= 3 || (jumpOff ? cur.length >= 1 : hjStats(hjMarks[sid] || {}).out)) return;
       marks[hjActive] = cur + action;
     }
     setHjMarks(prev => ({ ...prev, [sid]: marks }));
@@ -5220,7 +5259,6 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
         if (!auto) showToast(`Saved ${rows.length} placing results!`);
       } else {
         const isTrack = activity.type === 'track';
-        const lowerIsBetter = isTrack || activity.type === 'long_distance' || activity.type === 'relay' || activity.higherIsBetter === false;
         // Sprint results remember their heat so house points can score the championship heat separately
         const heatFields = sid => ({
           ...(isTrack ? { heat: heatSize !== 'All' ? (manualHeats[sid] || 1) : null } : {}),
@@ -5243,8 +5281,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
           const { count: verifyCount } = await supabase.from('event_results').select('*', { count: 'exact', head: true }).eq('event_activity_id', activity.id).in('student_id', rows.map(r => r.student_id));
           if (verifyCount === null || verifyCount < rows.length) throw new Error(`Verification failed: expected ${rows.length} rows, found ${verifyCount ?? 0}`);
         }
-        // Emptied boxes: undo any record the result had set, then delete it
-        for (const sid of cleared) await reconcileRecord(sid, null, lowerIsBetter);
+        // Emptied boxes: delete the result (the record sync below undoes any record it set)
         if (cleared.length > 0) {
           const { error: delErr } = await supabase.from('event_results').delete().eq('event_activity_id', activity.id).in('student_id', cleared);
           if (delErr) throw delErr;
@@ -5254,17 +5291,9 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
         const timeCount = withScores.length;
         if (!auto) showToast(`Saved ${timeCount} time${timeCount !== 1 ? 's' : ''}${posCount > 0 ? ` + ${posCount} position${posCount !== 1 ? 's' : ''}` : ''}.`);
 
-        // Records, best result first so only the best can claim a broken record. Adjusted times are not
-        // eligible, and a previous record breaker whose time got worse loses the record again.
+        // Records: flag every result under the record from before the event; the best holds it
         try {
-          const { data: flagRows, error: flagErr } = await supabase.from('event_results').select('student_id, is_new_record, record_prev')
-            .eq('event_activity_id', activity.id).in('student_id', withScores);
-          if (flagErr) throw flagErr;
-          const flagMap = Object.fromEntries((flagRows || []).map(r => [r.student_id, r]));
-          const ordered = [...withScores].sort((a, b) => lowerIsBetter ? parseFloat(scores[a]) - parseFloat(scores[b]) : parseFloat(scores[b]) - parseFloat(scores[a]));
-          for (const sid of ordered) {
-            await reconcileRecord(sid, adjustedIds.has(sid) ? null : parseFloat(scores[sid]), lowerIsBetter, flagMap[sid] || null);
-          }
+          await syncEventRecords();
         } catch (recErr) {
           console.error('Record update failed:', recErr);
           showToast(`Results saved, but the record couldn't be updated: ${recErr?.message || 'database error'}`, 'error');
@@ -5365,17 +5394,20 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
       const best = bestFrom(updated, sid);
       if (best != null) {
         // is_new_record is left out so a record already earned isn't wiped by a later attempt
+        // Every attempt is kept on the result so a tie on the best goes to the next-best attempt
+        const all = Array.from({ length: activity.maxAttempts || 3 }, (_, i) => updated[attKey(i + 1, sid)])
+          .map(a => (a && !a.isFoul && a.value != null ? parseFloat(a.value) : null));
         const { error } = await supabase.from('event_results').upsert(
-          { event_activity_id: activity.id, student_id: sid, result_value: best, recorded_by: user.id },
+          { event_activity_id: activity.id, student_id: sid, result_value: best, attempts_json: { attempts: all }, recorded_by: user.id },
           { onConflict: 'event_activity_id,student_id' });
         if (error) throw error;
         setScores(p => ({ ...p, [sid]: best }));
-        await reconcileRecord(sid, best, !attHigherIsBetter);
+        await syncEventRecords();
       } else {
         // Only fouls (or nothing) left: the athlete has no valid result
-        await reconcileRecord(sid, null, !attHigherIsBetter);
         const { error } = await supabase.from('event_results').delete().eq('event_activity_id', activity.id).eq('student_id', sid);
         if (error) throw error;
+        await syncEventRecords();
         setScores(p => { const { [sid]: _, ...rest } = p; return rest; });
       }
       setAttFailed(f => { if (!f.has(key)) return f; const s = new Set(f); s.delete(key); return s; });
@@ -5477,15 +5509,16 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
   );
   // Points each athlete currently earns from the SAVED results — the same calculation as Live Standings
   const rosterById = Object.fromEntries(studentRoster.map(s => [s.id, s]));
-  const scoredSaved = isTrial ? [] : scoreActivityResults({ activity_type: activity.type, higher_is_better: activity.higherIsBetter },
+  const scoredSaved = isTrial ? [] : scoreActivityResults({ activity_type: activity.type, higher_is_better: activity.higherIsBetter, name: activity.name },
     savedResults.map(r => ({ ...r, students: rosterById[r.student_id] || null })));
   const pointsBySid = Object.fromEntries(scoredSaved.map(r => [r.student_id, r]));
   const pointsCell = sid => {
     const r = pointsBySid[sid];
     if (!r) return <span className="text-slate-300 dark:text-slate-600">—</span>;
+    const pts = isRelayActivity ? r.team_points : r.calculated_points;
     return (
-      <span className="inline-flex items-center gap-1 font-bold text-slate-800 dark:text-slate-100" title={`${r.calculated_points} points${r.is_new_record ? ` (includes +${RECORD_BONUS_POINTS} record bonus)` : ''}${activity.type === 'track' && r.heat > 1 ? ' (later heat: 1 point)' : ''}`}>
-        {r.calculated_points}{r.is_new_record && <Trophy size={12} className="text-amber-500"/>}
+      <span className="inline-flex items-center gap-1 font-bold text-slate-800 dark:text-slate-100" title={`${pts} points${isRelayActivity ? ' for the house team (counted once)' : ''}${r.is_new_record ? ` (includes +${RECORD_BONUS_POINTS} record bonus)` : ''}${!isRelayActivity && activity.type === 'track' && r.heat > 1 ? ' (later heat: 1 point)' : ''}`}>
+        {pts}{r.is_new_record && <Trophy size={12} className="text-amber-500"/>}
       </span>
     );
   };
@@ -5530,8 +5563,15 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
     });
     const nextHeight = hjHeights.length ? (parseFloat(hjHeights[hjHeights.length - 1]) + 0.05).toFixed(2) : null;
     const cur = sid => (hjMarks[sid] || {})[hjActive] || '';
+    const jumpOffIds = new Set(scoredSaved.filter(r => r.needs_jumpoff).map(r => r.student_id));
+    const jumpOffTurn = sid => jumpOffIds.has(sid) && !cur(sid);
     const stillToJump = sid => { const c = cur(sid); return !stats[sid].out && c !== '-' && !c.endsWith('o') && c.length < 3; };
-    const ordered = [...studentRoster].sort((a, b) => (Number(stillToJump(b.id)) - Number(stillToJump(a.id))) || byHouseThenName(a, b));
+    const ordered = [...studentRoster].sort((a, b) => (Number(jumpOffIds.has(b.id)) - Number(jumpOffIds.has(a.id))) || (Number(stillToJump(b.id)) - Number(stillToJump(a.id))) || byHouseThenName(a, b));
+    const jumpOffGroups = (() => {
+      const g = {};
+      scoredSaved.filter(r => r.needs_jumpoff).forEach(r => { (g[r.place] = g[r.place] || []).push(r); });
+      return Object.values(g);
+    })();
     const markBoxes = sid => {
       const c = cur(sid);
       if (c === '-') return <span className="text-xs font-bold text-slate-400 px-2">Passed</span>;
@@ -5618,6 +5658,18 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
           )}
         </div>
 
+        {jumpOffGroups.length > 0 && (
+          <div className="rounded-xl border border-amber-400 dark:border-amber-600 bg-amber-50 dark:bg-amber-900/20 px-4 py-3 space-y-1">
+            <p className="text-sm font-bold text-amber-800 dark:text-amber-300 flex items-center gap-2"><AlertTriangle size={16}/> Jump-off needed</p>
+            {jumpOffGroups.map((g, i) => {
+              const sg = stats[g[0].student_id] || hjStats(g[0].attempts_json?.heights || {});
+              const names = g.map(r => { const s = studentRoster.find(x => x.id === r.student_id); return s ? `${s.first_name} ${s.last_name}` : '?'; }).join(' and ');
+              const failedAt = hjHeights.find(h => parseFloat(h) > (sg.best ?? 0));
+              return <p key={i} className="text-sm text-amber-800 dark:text-amber-200">{names}: tied for place {g[0].place} at {sg.best != null ? `${sg.best.toFixed(2)}m` : '—'} ({sg.failsAtBest} fails there, {sg.totalFails} in total). Add a height between {sg.best != null ? `${sg.best.toFixed(2)}m` : 'their best'}{failedAt ? ` and ${failedAt}m` : ''} with "Other", then give each one attempt. If both clear or both fail, try again at a new in-between height.</p>;
+            })}
+          </div>
+        )}
+
         {isLoading ? (
           <div className="text-center py-12"><Loader2 className="animate-spin mx-auto text-slate-400" size={28}/></div>
         ) : studentRoster.length === 0 ? (
@@ -5627,17 +5679,19 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
             {ordered.map(student => {
               const st = stats[student.id];
               const c = cur(student.id);
-              const canAttempt = !!hjActive && !isLocked && stillToJump(student.id);
+              const isJumpOff = jumpOffIds.has(student.id);
+              const canJumpOff = !!hjActive && !isLocked && jumpOffTurn(student.id);
+              const canAttempt = (!!hjActive && !isLocked && stillToJump(student.id)) || canJumpOff;
               const canPass = !!hjActive && !isLocked && !c && !st.out;
               const canUndo = !!hjActive && !isLocked && !!c;
               return (
-                <div key={student.id} className={`rounded-xl border px-3 py-2 md:flex md:flex-wrap md:items-center md:gap-x-4 ${st.out ? 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40 opacity-70' : canAttempt ? 'border-sky-200 dark:border-sky-800 bg-white/80 dark:bg-slate-800/60' : 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/60 dark:bg-emerald-900/10'}`}>
+                <div key={student.id} className={`rounded-xl border px-3 py-2 md:flex md:flex-wrap md:items-center md:gap-x-4 ${isJumpOff ? 'border-amber-400 dark:border-amber-600 bg-amber-50 dark:bg-amber-900/20' : st.out ? 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40 opacity-70' : canAttempt ? 'border-sky-200 dark:border-sky-800 bg-white/80 dark:bg-slate-800/60' : 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/60 dark:bg-emerald-900/10'}`}>
                   <div className="flex items-center gap-3 md:flex-1 min-w-0">
                     <div className="flex-1 min-w-0">
                       <p className="text-sm font-semibold text-slate-800 dark:text-slate-100 truncate">
                         {rankMap[student.id] && <span className="mr-1.5 text-sky-600 dark:text-sky-400">#{rankMap[student.id]}</span>}
                         {student.first_name} {student.last_name}
-                        {st.out && <span className="ml-2 text-xs font-bold text-red-500">OUT</span>}
+                        {isJumpOff ? <span className="ml-2 text-xs font-bold text-amber-600 dark:text-amber-400">JUMP-OFF</span> : st.out && <span className="ml-2 text-xs font-bold text-red-500">OUT</span>}
                       </p>
                       <p className="text-xs text-slate-400 mt-0.5 flex items-center gap-1.5">
                         <span className={`inline-block w-2 h-2 rounded-full ${getHouseColor(student.house, houseColors)}`}/>
@@ -5655,11 +5709,11 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                     )}
                     {kickButton(student.id)}
                   </div>
-                  {hjActive && !st.out && (canAttempt || canPass || canUndo) && (
+                  {hjActive && (!st.out || canJumpOff) && (canAttempt || canPass || canUndo) && (
                     <div className="flex gap-2 mt-2 md:mt-0 md:w-96 flex-shrink-0">
-                      <button onClick={() => hjTap(student.id, 'o')} disabled={!canAttempt}
+                      <button onClick={() => hjTap(student.id, 'o', canJumpOff)} disabled={!canAttempt}
                         className="flex-1 py-2.5 md:py-2 rounded-lg bg-emerald-500 hover:bg-emerald-600 disabled:opacity-30 text-white text-sm font-bold touch-manipulation">✓ Clear</button>
-                      <button onClick={() => hjTap(student.id, 'x')} disabled={!canAttempt}
+                      <button onClick={() => hjTap(student.id, 'x', canJumpOff)} disabled={!canAttempt}
                         className="flex-1 py-2.5 md:py-2 rounded-lg bg-red-500 hover:bg-red-600 disabled:opacity-30 text-white text-sm font-bold touch-manipulation">✗ Fail</button>
                       <button onClick={() => hjTap(student.id, '-')} disabled={!canPass}
                         className="px-3 py-2.5 md:py-2 rounded-lg border border-slate-300 dark:border-slate-600 disabled:opacity-30 text-slate-600 dark:text-slate-300 text-sm font-semibold touch-manipulation">Pass</button>
@@ -5667,7 +5721,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                         className="px-3 py-2.5 md:py-2 rounded-lg border border-slate-300 dark:border-slate-600 disabled:opacity-30 text-slate-600 dark:text-slate-300 text-sm font-semibold touch-manipulation">↶</button>
                     </div>
                   )}
-                  {hjActive && st.out && canUndo && (
+                  {hjActive && st.out && !canJumpOff && canUndo && (
                     <button onClick={() => hjTap(student.id, 'undo')} className="mt-2 md:mt-0 text-xs font-semibold text-slate-500 underline flex-shrink-0">Undo last entry at {hjActive}m</button>
                   )}
                   {hjEditing === student.id && (
