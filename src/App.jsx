@@ -5304,7 +5304,15 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
     setCurrentRecord(rec);
     if (refreshRecords) refreshRecords();
   };
-  const syncEventRecords = async () => {
+  // Before deleting results, keep the pre-event record that any record-breakers among them stored, so the
+  // sync can still put it back once they're gone
+  const recordPrevsOf = async ids => {
+    if (isTrial || !ids.length) return [];
+    const { data } = await supabase.from('event_results').select('is_new_record, record_prev')
+      .eq('event_activity_id', activity.id).in('student_id', ids);
+    return (data || []).filter(r => r.is_new_record && r.record_prev?.record_value != null).map(r => r.record_prev);
+  };
+  const syncEventRecords = async (deletedPrevs = []) => {
     if (isTrial || activity.scoringType === 'placing') return;
     const lowerIsBetter = isRelayActivity || ['track', 'long_distance', 'relay'].includes(activity.type) || activity.higherIsBetter === false;
     const beats = (a, b) => lowerIsBetter ? a < b : a > b;
@@ -5312,7 +5320,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
       .select('student_id, result_value, is_adjusted, is_new_record, record_prev').eq('event_activity_id', activity.id);
     if (error) throw error;
     // The record from before the event: what the breakers stored (the least impressive, if they differ), else the one on file
-    const prevs = (rows || []).filter(r => r.is_new_record && r.record_prev?.record_value != null).map(r => r.record_prev);
+    const prevs = [...(rows || []).filter(r => r.is_new_record && r.record_prev?.record_value != null).map(r => r.record_prev), ...deletedPrevs];
     const cur = recordRef.current;
     const baseline = prevs.length
       ? prevs.reduce((w, p) => beats(parseFloat(w.record_value), parseFloat(p.record_value)) ? p : w)
@@ -5362,9 +5370,10 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
     const st = hjStats(marks);
     try {
       if (!Object.values(marks).some(m => m)) {
+        const prevs = await recordPrevsOf([sid]);
         const { error } = await supabase.from('event_results').delete().eq('event_activity_id', activity.id).eq('student_id', sid);
         if (error) throw error;
-        await syncEventRecords();
+        await syncEventRecords(prevs);
       } else {
         const { error } = await supabase.from('event_results').upsert(
           { event_activity_id: activity.id, student_id: sid, result_value: st.best ?? 0, attempts_json: { heights: marks }, recorded_by: user.id },
@@ -5610,7 +5619,9 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
           if (verifyCount === null || verifyCount < rows.length) throw new Error(`Verification failed: expected ${rows.length} rows, found ${verifyCount ?? 0}`);
         }
         // Emptied boxes: delete the result (the record sync below undoes any record it set)
+        let deletedPrevs = [];
         if (cleared.length > 0) {
+          deletedPrevs = await recordPrevsOf(cleared);
           const { error: delErr } = await supabase.from('event_results').delete().eq('event_activity_id', activity.id).in('student_id', cleared);
           if (delErr) throw delErr;
         }
@@ -5621,7 +5632,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
 
         // Records: flag every result under the record from before the event; the best holds it
         try {
-          await syncEventRecords();
+          await syncEventRecords(deletedPrevs);
         } catch (recErr) {
           console.error('Record update failed:', recErr);
           showToast(`Results saved, but the record couldn't be updated: ${recErr?.message || 'database error'}`, 'error');
@@ -5733,9 +5744,10 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
         await syncEventRecords();
       } else {
         // Only fouls (or nothing) left: the athlete has no valid result
+        const prevs = await recordPrevsOf([sid]);
         const { error } = await supabase.from('event_results').delete().eq('event_activity_id', activity.id).eq('student_id', sid);
         if (error) throw error;
-        await syncEventRecords();
+        await syncEventRecords(prevs);
         setScores(p => { const { [sid]: _, ...rest } = p; return rest; });
       }
       setAttFailed(f => { if (!f.has(key)) return f; const s = new Set(f); s.delete(key); return s; });
