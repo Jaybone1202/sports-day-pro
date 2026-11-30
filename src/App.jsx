@@ -4967,7 +4967,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
   useEffect(() => {
     if (isTrial) { setCurrentRecord(null); return; }
     const matched = schoolRecords.find(r =>
-      normalizeString(r.activity_name) === normalizeString(activity.name.trim()) &&
+      normalizeString(r.activity_name) === normalizeString((activity.name || '').trim()) &&
       normalizeString(r.age_group)     === normalizeString(activity.ageGroup) &&
       normalizeString(r.gender)        === normalizeString(activity.gender)
     );
@@ -5283,7 +5283,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
   // School records during the event. Every result that beats the record from BEFORE the event is flagged
   // (is_new_record, +2) and stores that original record in record_prev. The best of them holds the record;
   // if they are all undone, the original record comes back. Adjusted times and placings never count.
-  const recordKey = { school_id: user.school_id, activity_name: activity.name.trim(), age_group: (activity.ageGroup||'').replace(/[\s/\\-]/g,''), gender: activity.gender };
+  const recordKey = { school_id: user.school_id, activity_name: (activity.name || '').trim(), age_group: (activity.ageGroup||'').replace(/[\s/\\-]/g,''), gender: activity.gender };
   const isRelayActivity = isRelayAct({ activity_type: activity.type, name: activity.name });
   const holderLabel = s => isRelayActivity ? `${s.house} relay team` : `${s.first_name} ${s.last_name} (${s.house})`;
   const saveRecord = async rec => {
@@ -5458,7 +5458,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
 
   const handleManualRecordUpdate = async () => {
     if (!(parseFloat(editableRecord.value) > 0)) return;
-    const payload = { school_id: user.school_id, activity_name: activity.name.trim(), age_group: (activity.ageGroup||'').replace(/[\s/\\-]/g,''), gender: activity.gender, record_value: parseFloat(editableRecord.value), record_holder: (editableRecord.holder || '').trim() };
+    const payload = { school_id: user.school_id, activity_name: (activity.name || '').trim(), age_group: (activity.ageGroup||'').replace(/[\s/\\-]/g,''), gender: activity.gender, record_value: parseFloat(editableRecord.value), record_holder: (editableRecord.holder || '').trim() };
     try {
       const { error } = await supabase.from('event_records').upsert(payload, { onConflict: 'school_id, activity_name, age_group, gender' });
       if (error) throw error;
