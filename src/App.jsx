@@ -333,30 +333,12 @@ const calculateStandings = (results, activities, houseColors) => {
   Object.keys(resultsByActivity).forEach(actId => {
     const act = activities.find(a => a.id === actId);
     if (!act) return;
-    const actResults = resultsByActivity[actId];
-
-    // Times (track, middle distance, relays) and placings rank lowest-first; distances highest-first
-    const lowerIsBetter = ['track', 'long_distance', 'relay', 'placing'].includes(act.activity_type) || act.higher_is_better === false;
-    const val = r => parseFloat(r.result_value);
-    // High jump results carry their attempts, so equal heights are split by count-back
-    const hj = new Map(actResults.filter(r => r.attempts_json?.heights).map(r => [r, hjStats(r.attempts_json.heights)]));
-    actResults.sort((a, b) => (lowerIsBetter ? val(a) - val(b) : val(b) - val(a))
-      || (hj.has(a) && hj.has(b) ? hjCompare(hj.get(a), hj.get(b)) : 0));
-
-    // Sprints: only the championship heat (heat 1, or results saved without a heat) is placed 7-5-4-3-2-1;
-    // every runner in a later heat gets 1 point regardless of time
-    let place = 0;
-    actResults.forEach(res => {
+    scoreActivityResults(act, resultsByActivity[actId]).forEach(res => {
       const studentData = (Array.isArray(res.students) ? res.students[0] : res.students) || {};
       const house = studentData.house || 'Unassigned';
-      const laterHeat = act.activity_type === 'track' && res.heat > 1;
-      let pts = laterHeat ? 1 : (place < POINTS_MAP.length ? POINTS_MAP[place] : 1);
-      if (!laterHeat) place++;
-      if (res.is_new_record) pts += RECORD_BONUS_POINTS;
-      res.calculated_points = pts;
       if (house !== 'Unassigned') {
         if (!housePoints[house]) housePoints[house] = 0;
-        housePoints[house] += pts;
+        housePoints[house] += res.calculated_points;
       }
     });
   });
@@ -364,6 +346,31 @@ const calculateStandings = (results, activities, houseColors) => {
   return Object.keys(housePoints)
     .map(house => ({ name: house, points: housePoints[house], color: getHouseColor(house, houseColors) }))
     .sort((a, b) => b.points - a.points);
+};
+
+// Points for one event's saved results (act needs activity_type and higher_is_better).
+// Sorts actResults best first and sets calculated_points on each; used by the standings and
+// by the Points column on the staff entry screens, so both always agree.
+const scoreActivityResults = (act, actResults) => {
+  // Times (track, middle distance, relays) and placings rank lowest-first; distances highest-first
+  const lowerIsBetter = ['track', 'long_distance', 'relay', 'placing'].includes(act.activity_type) || act.higher_is_better === false;
+  const val = r => parseFloat(r.result_value);
+  // High jump results carry their attempts, so equal heights are split by count-back
+  const hj = new Map(actResults.filter(r => r.attempts_json?.heights).map(r => [r, hjStats(r.attempts_json.heights)]));
+  actResults.sort((a, b) => (lowerIsBetter ? val(a) - val(b) : val(b) - val(a))
+    || (hj.has(a) && hj.has(b) ? hjCompare(hj.get(a), hj.get(b)) : 0));
+
+  // Sprints: only the championship heat (heat 1, or results saved without a heat) is placed 7-5-4-3-2-1;
+  // every runner in a later heat gets 1 point regardless of time
+  let place = 0;
+  actResults.forEach(res => {
+    const laterHeat = act.activity_type === 'track' && res.heat > 1;
+    let pts = laterHeat ? 1 : (place < POINTS_MAP.length ? POINTS_MAP[place] : 1);
+    if (!laterHeat) place++;
+    if (res.is_new_record) pts += RECORD_BONUS_POINTS;
+    res.calculated_points = pts;
+  });
+  return actResults;
 };
 
 // Aggressive string normaliser for record matching
@@ -4521,6 +4528,15 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
   const [pendingHeat, setPendingHeat] = useState(null);
   const [showUnsavedHeatModal, setShowUnsavedHeatModal] = useState(false);
   const [lastSavedTime, setLastSavedTime] = useState(null);
+  // Results as saved in the database, for the Points column (what Live Standings will count)
+  const [savedResults, setSavedResults] = useState([]);
+  useEffect(() => {
+    if (isTrial || !lastSavedTime) return;
+    let cancelled = false;
+    supabase.from('event_results').select('*').eq('event_activity_id', activity.id)
+      .then(({ data }) => { if (!cancelled && data) setSavedResults(data); });
+    return () => { cancelled = true; };
+  }, [lastSavedTime, activity.id, isTrial]);
   const [savedStudentIds, setSavedStudentIds] = useState(new Set());
   const [saveError, setSaveError] = useState(null); // persistent save-failure message
 
@@ -4717,6 +4733,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
 
         const { data: existing } = await supabase.from('event_results').select('*').eq('event_activity_id', activity.id);
         setAdjustedIds(new Set((existing || []).filter(r => r.is_adjusted).map(r => r.student_id)));
+        setSavedResults(existing || []);
         if (isHighJumpEvent && !isRefresh) {
           const marks = {};
           const heights = new Set();
@@ -5160,7 +5177,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
         showToast(`Saved ${rows.length} placing results!`);
       } else {
         const isTrack = activity.type === 'track';
-        const lowerIsBetter = isTrack || activity.type === 'long_distance' || activity.higherIsBetter === false;
+        const lowerIsBetter = isTrack || activity.type === 'long_distance' || activity.type === 'relay' || activity.higherIsBetter === false;
         // Sprint results remember their heat so house points can score the championship heat separately
         const heatFields = sid => ({
           ...(isTrack ? { heat: heatSize !== 'All' ? (manualHeats[sid] || 1) : null } : {}),
@@ -5399,6 +5416,35 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
       </div>
     </div>
   );
+  // Points each athlete currently earns from the SAVED results — the same calculation as Live Standings
+  const scoredSaved = isTrial ? [] : scoreActivityResults({ activity_type: activity.type, higher_is_better: activity.higherIsBetter }, savedResults.map(r => ({ ...r })));
+  const pointsBySid = Object.fromEntries(scoredSaved.map(r => [r.student_id, r]));
+  const pointsCell = sid => {
+    const r = pointsBySid[sid];
+    if (!r) return <span className="text-slate-300 dark:text-slate-600">—</span>;
+    return (
+      <span className="inline-flex items-center gap-1 font-bold text-slate-800 dark:text-slate-100" title={`${r.calculated_points} points${r.is_new_record ? ` (includes +${RECORD_BONUS_POINTS} record bonus)` : ''}${activity.type === 'track' && r.heat > 1 ? ' (later heat: 1 point)' : ''}`}>
+        {r.calculated_points}{r.is_new_record && <Trophy size={12} className="text-amber-500"/>}
+      </span>
+    );
+  };
+  const houseTotals = (() => {
+    const t = {};
+    const houseOf = Object.fromEntries(studentRoster.map(s => [s.id, s.house]));
+    scoredSaved.forEach(r => { const h = houseOf[r.student_id] || 'Other'; t[h] = (t[h] || 0) + r.calculated_points; });
+    return Object.entries(t).sort((a, b) => b[1] - a[1]);
+  })();
+  const pointsBar = !isTrial && houseTotals.length > 0 && (
+    <div className="flex items-center gap-x-4 gap-y-1 flex-wrap text-sm px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
+      <span className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Saved points</span>
+      {houseTotals.map(([h, p]) => (
+        <span key={h} className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-200">
+          <span className={`inline-block w-2.5 h-2.5 rounded-full ${getHouseColor(h, houseColors)}`}/>{h} <b>{p}</b>
+        </span>
+      ))}
+      <span className="text-xs text-slate-400">{scoredSaved.length} result{scoredSaved.length !== 1 ? 's' : ''}{scoredSaved.some(r => r.is_new_record) ? ` · incl. +${RECORD_BONUS_POINTS} record bonus` : ''}</span>
+    </div>
+  );
   const flagButton = !isTrial && (
     <button onClick={() => setShowFlagModal(true)} className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-semibold text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-900/30 hover:bg-amber-100 dark:hover:bg-amber-900/50 border border-amber-200 dark:border-amber-700 transition-colors">
       <AlertCircle size={15}/> Flag Issue
@@ -5571,11 +5617,13 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                   <span className="w-7 font-bold text-sky-600 dark:text-sky-400">#{rankMap[s.id]}</span>
                   <span className="flex-1 truncate text-slate-700 dark:text-slate-200">{s.first_name} {s.last_name} <span className="text-xs text-slate-400">{s.house}</span></span>
                   <span className="font-mono text-xs text-slate-500 dark:text-slate-400">{fmtStats(stats[s.id])}</span>
+                  <span className="w-12 text-right text-xs text-slate-400">{pointsCell(s.id)} pts</span>
                 </div>
               ))}
             </div>
           </div>
         )}
+        {pointsBar}
         {excludedBar}
       </div>
     );
@@ -5630,6 +5678,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                     <th className="px-3 py-2 font-semibold text-center text-xs text-slate-400">Trial</th>
                     {Array.from({ length: max }, (_, i) => <th key={i} className="px-2 py-2 font-semibold text-center w-24">Attempt {i + 1}</th>)}
                     <th className="px-3 py-2 font-semibold text-center w-20 text-emerald-600 dark:text-emerald-400">Best</th>
+                    <th className="px-3 py-2 font-semibold text-center w-14" title="House points from the saved results">Pts</th>
                     <th className="px-2 py-2 w-10"></th>
                   </tr>
                 </thead>
@@ -5638,7 +5687,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                     <React.Fragment key={student.id}>
                     {(idx === 0 || rows[idx - 1].house !== student.house) && (
                       <tr className="bg-slate-100/80 dark:bg-slate-700/40">
-                        <td colSpan={max + 5} className="px-3 py-1 font-bold text-slate-700 dark:text-slate-300 text-xs uppercase tracking-wider">
+                        <td colSpan={max + 6} className="px-3 py-1 font-bold text-slate-700 dark:text-slate-300 text-xs uppercase tracking-wider">
                           <span className={`inline-block w-2 h-2 rounded-full mr-2 ${getHouseColor(student.house, houseColors)}`}/>{student.house || 'Unassigned'}
                         </td>
                       </tr>
@@ -5678,6 +5727,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                         );
                       })}
                       <td className="px-3 py-1.5 text-center font-mono font-bold text-emerald-600 dark:text-emerald-400">{bests[student.id] ?? <span className="text-slate-300 font-normal">—</span>}</td>
+                      <td className="px-3 py-1.5 text-center">{pointsCell(student.id)}</td>
                       <td className="px-2 py-1.5 text-center">{kickButton(student.id)}</td>
                     </tr>
                     </React.Fragment>
@@ -5688,6 +5738,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
             {excludedBar}
           </Card>
         )}
+        {pointsBar}
       </div>
     );
   }
@@ -6083,6 +6134,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                     ) : (
                       <th className="px-3 py-1.5 font-semibold w-48 text-right">{isTimedRace ? `Position · Time (${unitLabel})` : `Result (${unitLabel})`}</th>
                     )}
+                    {!isTrial && <th className="px-3 py-1.5 font-semibold text-center w-14" title="House points from the saved results">Pts</th>}
                     {!isTrial && <th className="px-3 py-1.5 w-12"></th>}
                   </tr>
                 </thead>
@@ -6257,6 +6309,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                                     </div>
                                   )}
                                 </td>}
+                                {!isTrial && <td className="px-3 py-1.5 text-center">{pointsCell(student.id)}</td>}
                                 {!isTrial && (
                                   <td className="px-3 py-1.5">
                                     <button onClick={() => setModalConfig({ isOpen: true, type: 'kick', payload: student.id })} title="Mark DNS/DNF/DQ" className="text-slate-300 hover:text-red-500 transition-colors opacity-0 group-hover/row:opacity-100">
@@ -6278,6 +6331,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
           </>
         )}
       </Card>
+      {pointsBar}
 
       {/* Heights mode: jump-off section — always visible so staff can enter results any time */}
       {isTrial && tScoringMode === 'heights' && tHeights.length > 0 && (() => {
