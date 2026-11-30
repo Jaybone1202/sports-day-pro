@@ -357,8 +357,13 @@ const scoreActivityResults = (act, actResults) => {
   const val = r => parseFloat(r.result_value);
   // High jump results carry their attempts, so equal heights are split by count-back
   const hj = new Map(actResults.filter(r => r.attempts_json?.heights).map(r => [r, hjStats(r.attempts_json.heights)]));
+  // Still tied: surname, then first name (same rule as the Athletes List), then id so the order never varies
+  const st = r => (Array.isArray(r.students) ? r.students[0] : r.students) || {};
+  const nameKey = r => `${(st(r).last_name || '').trim().toLowerCase()}|${(st(r).first_name || '').trim().toLowerCase()}`;
   actResults.sort((a, b) => (lowerIsBetter ? val(a) - val(b) : val(b) - val(a))
-    || (hj.has(a) && hj.has(b) ? hjCompare(hj.get(a), hj.get(b)) : 0));
+    || (hj.has(a) && hj.has(b) ? hjCompare(hj.get(a), hj.get(b)) : 0)
+    || nameKey(a).localeCompare(nameKey(b))
+    || String(a.student_id).localeCompare(String(b.student_id)));
 
   // Sprints: only the championship heat (heat 1, or results saved without a heat) is placed 7-5-4-3-2-1;
   // every runner in a later heat gets 1 point regardless of time
@@ -5457,7 +5462,9 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
     </div>
   );
   // Points each athlete currently earns from the SAVED results — the same calculation as Live Standings
-  const scoredSaved = isTrial ? [] : scoreActivityResults({ activity_type: activity.type, higher_is_better: activity.higherIsBetter }, savedResults.map(r => ({ ...r })));
+  const rosterById = Object.fromEntries(studentRoster.map(s => [s.id, s]));
+  const scoredSaved = isTrial ? [] : scoreActivityResults({ activity_type: activity.type, higher_is_better: activity.higherIsBetter },
+    savedResults.map(r => ({ ...r, students: rosterById[r.student_id] || null })));
   const pointsBySid = Object.fromEntries(scoredSaved.map(r => [r.student_id, r]));
   const pointsCell = sid => {
     const r = pointsBySid[sid];
@@ -5622,6 +5629,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                         <span className={`inline-block w-2 h-2 rounded-full ${getHouseColor(student.house, houseColors)}`}/>
                         {student.house} · {student.class}
                         {fmtStats(st) && <span className="ml-1 font-mono text-emerald-600 dark:text-emerald-400">{fmtStats(st)}</span>}
+                        {pointsBySid[student.id] && <span className="ml-2 inline-flex items-center gap-1 px-1.5 rounded bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200">{pointsCell(student.id)} pts</span>}
                       </p>
                     </div>
                     {hjActive && markBoxes(student.id)}
