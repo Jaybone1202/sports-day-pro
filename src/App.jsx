@@ -400,6 +400,8 @@ const scoreActivityResults = (act, actResults) => {
     const laterHeat = !relay && act.activity_type === 'track' && res.heat > 1;
     res.needs_jumpoff = false;
     let pts;
+    // No mark (high jump with no height cleared, or a 0 typed in): no place and no points
+    if (!(val(res) > 0)) { res.place = null; res.calculated_points = 0; res.team_points = 0; return; }
     if (laterHeat) pts = 1;
     else {
       const tied = prev && perf(prev, res) === 0;
@@ -6005,7 +6007,8 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
   if (isHighJumpEvent) {
     const stats = Object.fromEntries(studentRoster.map(s => [s.id, hjStats(hjMarks[s.id] || {})]));
     const competing = studentRoster.filter(s => Object.values(hjMarks[s.id] || {}).some(m => m && m !== '-'));
-    const ranked = [...competing].sort((a, b) => hjCompare(stats[a.id], stats[b.id]) || byName(a, b));
+    // Only athletes who have cleared a height are placed
+    const ranked = competing.filter(s => stats[s.id].best != null).sort((a, b) => hjCompare(stats[a.id], stats[b.id]) || byName(a, b));
     const rankMap = {};
     ranked.forEach((s, i) => {
       const prev = ranked[i - 1];
