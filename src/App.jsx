@@ -4513,6 +4513,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
   const [hjActive, setHjActive]             = useState(null);
   const [hjStartInput, setHjStartInput]     = useState('');
   const [hjUnsaved, setHjUnsaved]           = useState(new Set());
+  const [hjEditing, setHjEditing]           = useState(null); // athlete whose marks are open for correction
   // Sprints on sports day open in the heats printed on the Athletes List
   const [heatSize, setHeatSize]             = useState(!isTrial && activity.type === 'track' ? 'planned' : 'All');
   const [manualHeats, setManualHeats]       = useState({});
@@ -5053,6 +5054,19 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
     }
     setHjMarks(prev => ({ ...prev, [sid]: marks }));
     hjPersist(sid, marks);
+  };
+  // Correction: set an athlete's whole result at one height (works at any height, even once they're out)
+  const hjSetMark = (sid, h, val) => {
+    if (isLocked) return;
+    const marks = { ...(hjMarks[sid] || {}) };
+    if (val) marks[h] = val; else delete marks[h];
+    setHjMarks(prev => ({ ...prev, [sid]: marks }));
+    hjPersist(sid, marks);
+  };
+  const hjClearAll = sid => {
+    if (isLocked) return;
+    setHjMarks(prev => ({ ...prev, [sid]: {} }));
+    hjPersist(sid, {});
   };
   const hjAddHeight = (raw) => {
     const v = parseFloat(raw);
@@ -5617,7 +5631,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
               const canPass = !!hjActive && !isLocked && !c && !st.out;
               const canUndo = !!hjActive && !isLocked && !!c;
               return (
-                <div key={student.id} className={`rounded-xl border px-3 py-2 md:flex md:items-center md:gap-4 ${st.out ? 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40 opacity-70' : canAttempt ? 'border-sky-200 dark:border-sky-800 bg-white/80 dark:bg-slate-800/60' : 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/60 dark:bg-emerald-900/10'}`}>
+                <div key={student.id} className={`rounded-xl border px-3 py-2 md:flex md:flex-wrap md:items-center md:gap-x-4 ${st.out ? 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40 opacity-70' : canAttempt ? 'border-sky-200 dark:border-sky-800 bg-white/80 dark:bg-slate-800/60' : 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/60 dark:bg-emerald-900/10'}`}>
                   <div className="flex items-center gap-3 md:flex-1 min-w-0">
                     <div className="flex-1 min-w-0">
                       <p className="text-sm font-semibold text-slate-800 dark:text-slate-100 truncate">
@@ -5633,6 +5647,12 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                       </p>
                     </div>
                     {hjActive && markBoxes(student.id)}
+                    {!isLocked && hjHeights.length > 0 && (
+                      <button onClick={() => setHjEditing(e => e === student.id ? null : student.id)} title="Correct this athlete's marks at any height"
+                        className={`p-1.5 rounded-lg transition-colors ${hjEditing === student.id ? 'bg-sky-100 text-sky-600 dark:bg-sky-900/40 dark:text-sky-300' : 'text-slate-400 hover:text-sky-500'}`}>
+                        <Edit size={16}/>
+                      </button>
+                    )}
                     {kickButton(student.id)}
                   </div>
                   {hjActive && !st.out && (canAttempt || canPass || canUndo) && (
@@ -5649,6 +5669,24 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
                   )}
                   {hjActive && st.out && canUndo && (
                     <button onClick={() => hjTap(student.id, 'undo')} className="mt-2 md:mt-0 text-xs font-semibold text-slate-500 underline flex-shrink-0">Undo last entry at {hjActive}m</button>
+                  )}
+                  {hjEditing === student.id && (
+                    <div className="md:basis-full w-full mt-2 pt-2 border-t border-slate-200 dark:border-slate-700">
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mb-2">Correct {student.first_name}'s marks at any height. Each change saves straight away.</p>
+                      <div className="flex flex-wrap items-end gap-2">
+                        {hjHeights.map(h => (
+                          <label key={h} className="flex flex-col items-center gap-1 text-xs font-mono text-slate-500 dark:text-slate-400">
+                            {h}m
+                            <select value={(hjMarks[student.id] || {})[h] || ''} onChange={e => hjSetMark(student.id, h, e.target.value)}
+                              className="px-2 py-1.5 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-700 dark:text-white text-sm font-sans outline-none focus:ring-2 focus:ring-sky-400">
+                              {[['', '—'], ['o', '✓'], ['xo', '✗ ✓'], ['xxo', '✗ ✗ ✓'], ['x', '✗'], ['xx', '✗ ✗'], ['xxx', '✗ ✗ ✗'], ['-', 'Pass']].map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                            </select>
+                          </label>
+                        ))}
+                        <button onClick={() => { hjClearAll(student.id); }} className="px-3 py-1.5 rounded-lg text-sm font-semibold text-red-500 border border-red-200 dark:border-red-800 hover:bg-red-50 dark:hover:bg-red-900/20">Clear all</button>
+                        <button onClick={() => setHjEditing(null)} className="px-3 py-1.5 rounded-lg text-sm font-semibold bg-sky-500 hover:bg-sky-600 text-white">Done</button>
+                      </div>
+                    </div>
                   )}
                 </div>
               );
