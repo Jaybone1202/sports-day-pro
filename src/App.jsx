@@ -3894,7 +3894,7 @@ const AthletesListModule = ({ user, showToast, onBack }) => {
                   let entry = null, ea = null;
                   for (const e of easForName) { const found = eaAthletes[e.id]?.find(r => r.student_id === student.id); if (found) { entry = found; ea = e; break; } }
                   if (!entry) return `<td class="tick na">—</td>`;
-                  const ag = abbrevAg(ea.age_group);
+                  const ag = escHtml(abbrevAg(ea.age_group));
                   const isRelayEaCell = /relay/i.test(ea.name || '');
                   const isTrackEa = !isRelayEaCell && (ea.activity_type === 'track' || (!ea.activity_type && ea.unit === 'seconds'));
                   const isReserve = !isTrackEa && !isRelayEaCell && ea.participants_per_house && entry.houseRank === ea.participants_per_house + 1;
@@ -3903,11 +3903,11 @@ const AthletesListModule = ({ user, showToast, onBack }) => {
                     return `<td class="tick ${cls2}"><div>H${entry.heat}${ag?' <span style="font-size:8px;opacity:0.75">'+ag+'</span>':''}</div></td>`;
                   }
                   if (isReserve) {
-                    const hRes = (entry.student?.house||'').toUpperCase();
+                    const hRes = escHtml((entry.student?.house||'').toUpperCase());
                     return `<td class="tick reserve"><div>${hRes} RES${ag?' <span style="font-size:8px;opacity:0.75">'+ag+'</span>':''}</div></td>`;
                   }
                   if (!entry.selected) return `<td class="tick na">—</td>`;
-                  const h2 = (entry.student?.house||'').toUpperCase();
+                  const h2 = escHtml((entry.student?.house||'').toUpperCase());
                   const houseLabel = h2;
                   return `<td class="tick done"><div>${houseLabel}${ag?' <span style="font-size:8px;opacity:0.75">'+ag+'</span>':''}</div></td>`;
                 }).join('');
@@ -5088,6 +5088,9 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
     return () => { cancelled = true; };
   }, [lastSavedTime, activity.id, isTrial]);
   const [savedStudentIds, setSavedStudentIds] = useState(new Set());
+  // Results this device has loaded or saved. Only these can be deleted by emptying a box, so a save never
+  // deletes a result that another phone entered for the same event after this one opened it.
+  const knownIds = React.useRef(new Set());
   const [saveError, setSaveError] = useState(null); // persistent save-failure message
 
   // Per-student position override for track activities where a time isn't available
@@ -5284,6 +5287,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
         const { data: existing } = await supabase.from('event_results').select('*').eq('event_activity_id', activity.id);
         setAdjustedIds(new Set((existing || []).filter(r => r.is_adjusted).map(r => r.student_id)));
         setSavedResults(existing || []);
+        (existing || []).forEach(r => knownIds.current.add(r.student_id));
         if (isHighJumpEvent && !isRefresh) {
           const marks = {};
           const heights = new Set();
@@ -5800,7 +5804,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
     // Saved results whose box has since been emptied: these get deleted (and any record they set undone)
     const rosterIds = new Set(studentRoster.map(s => s.id));
     const cleared = isTrial ? [] : [...new Set(savedResults.map(r => r.student_id))]
-      .filter(id => (rosterIds.has(id) || relayDrop.has(id)) && !withScores.includes(id) && !positionIds.has(id));
+      .filter(id => ((rosterIds.has(id) && knownIds.current.has(id)) || relayDrop.has(id)) && !withScores.includes(id) && !positionIds.has(id));
     // Trials: allow saving with 0 scores (bookmarks session so it can be reopened safely)
     if (!isTrial && withScores.length === 0 && positionRows.length === 0 && cleared.length === 0) { if (!auto) showToast('No scores entered.', 'error'); else setIsDirty(false); return; }
     const invalid = withScores.filter(id => !isValidScore(scores[id]));
@@ -5906,6 +5910,7 @@ const StaffScoringView = ({ user, showToast, activity, houseColors, schoolRecord
     }
     setSaveError(null);
     setLastSavedTime(new Date());
+    [...withScores, ...positionRows.map(r => r.id)].forEach(id => knownIds.current.add(id));
     setSavedStudentIds(prev => {
       const next = new Set([...prev, ...withScores, ...positionRows.map(r => r.id)]);
       cleared.forEach(id => next.delete(id));
