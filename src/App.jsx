@@ -3615,6 +3615,14 @@ const ChecklistModule = ({ user, showToast, onBack }) => {
 // Middle distance: no lanes.
 // ==========================================
 const LANE_HOUSE_ORDER = ['disa', 'protea', 'erica'];
+// Relay lanes from the race organiser (inside = lane 1, middle = 2, outside = 3), per gender and age group.
+// U13 and older run the Open relay. Groups not listed fall back to LANE_HOUSE_ORDER.
+const RELAY_LANE_ORDER = {
+  'boys|10':  ['erica', 'protea', 'disa'],   'girls|10':  ['disa', 'erica', 'protea'],
+  'boys|11':  ['protea', 'disa', 'erica'],   'girls|11':  ['erica', 'protea', 'disa'],
+  'boys|12':  ['disa', 'erica', 'protea'],   'girls|12':  ['protea', 'disa', 'erica'],
+  'boys|open': ['erica', 'protea', 'disa'],  'girls|open': ['disa', 'erica', 'protea'],
+};
 const printRaceSheets = (kind, { eventActivities, students, selections, houseColors }) => {
   const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const houses = [...new Set((students || []).map(s => s.house).filter(Boolean))].sort((a, b) => {
@@ -3623,9 +3631,17 @@ const printRaceSheets = (kind, { eventActivities, students, selections, houseCol
   });
   const hIdx = h => houses.indexOf(h);
   const sprintLane = r => hIdx(r.student.house) * SPRINT_HEAT_GROUP + ((r.houseRank - 1) % SPRINT_HEAT_GROUP) + 1;
-  const relayLane = h => hIdx(h) + 1;
+  const relayOrder = ea => {
+    const n = parseInt((ea?.age_group || '').match(/\d+/)?.[0] || '0', 10);
+    const age = n >= 13 || /open/i.test(ea?.age_group || '') ? 'open' : String(n);
+    const g = /^(girls?|female)$/i.test((ea?.gender || '').trim()) ? 'girls' : 'boys';
+    const order = RELAY_LANE_ORDER[`${g}|${age}`];
+    return order && houses.every(h => order.includes(h.toLowerCase())) ? houses.slice().sort((a, b) => order.indexOf(a.toLowerCase()) - order.indexOf(b.toLowerCase())) : houses;
+  };
+  const relayLane = (h, ea) => relayOrder(ea).indexOf(h) + 1;
+  const LANE_POS = ['Inside', 'Middle', 'Outside'];
   const laneKey = houses.map((h, i) => `${esc(h)} ${i * SPRINT_HEAT_GROUP + 1}–${(i + 1) * SPRINT_HEAT_GROUP}`).join(' · ');
-  const relayKey = houses.map((h, i) => `${esc(h)} lane ${i + 1}`).join(' · ');
+  const relayKey = ea => relayOrder(ea).map((h, i) => `${esc(h)} lane ${i + 1}${relayOrder(ea).length === 3 ? ` (${LANE_POS[i].toLowerCase()})` : ''}`).join(' · ');
   const dot = h => `<span class="dot" style="background:${esc(houseColors?.[h] || '#94a3b8')}"></span>`;
   const nm = s => `${esc(s.first_name)} ${esc(s.last_name)}`;
   const ageNum = ag => parseInt((ag || '').match(/\d+/)?.[0] || '99', 10);
@@ -3680,13 +3696,13 @@ const printRaceSheets = (kind, { eventActivities, students, selections, houseCol
     pages = eas.filter(ea => typeOf(ea) === 'relay').map(ea => {
       const entries = entriesOf(ea);
       if (!entries.length) return '';
-      const rows = houses.map(h => {
+      const rows = relayOrder(ea).map(h => {
         const team = entries.filter(r => r.student.house === h);
         const runners = team.filter(r => roleOf(ea, r) === 'in').map(r => `<div>${nm(r.student)} <span class="muted">${esc(r.student.class)}</span></div>`).join('') || '<span class="muted">No team</span>';
         const res = team.filter(r => roleOf(ea, r) === 'reserve').map(r => `${nm(r.student)} <span class="muted">${esc(r.student.class)}</span>`).join(', ');
-        return `<tr><td class="lane big">${relayLane(h)}</td><td class="house">${dot(h)}<b>${esc(h)}</b></td><td class="name">${runners}${res ? `<div class="muted small">Reserve: ${res}</div>` : ''}</td><td class="box"></td><td class="box"></td></tr>`;
+        return `<tr><td class="lane big">${relayLane(h, ea)}</td><td class="house">${dot(h)}<b>${esc(h)}</b>${relayOrder(ea).length === 3 ? `<div class="muted small">${LANE_POS[relayLane(h, ea) - 1]}</div>` : ''}</td><td class="name">${runners}${res ? `<div class="muted small">Reserve: ${res}</div>` : ''}</td><td class="box"></td><td class="box"></td></tr>`;
       }).join('');
-      return page(`${esc(groupLabel(ea))} — ${esc(ea.name)}`, 'Race checker sheet', `Lanes: ${relayKey}`, `<table class="relay"><thead><tr><th class="lane">Lane</th><th>House</th><th>Runners</th><th class="box">Time</th><th class="box">Place</th></tr></thead><tbody>${rows}</tbody></table>`);
+      return page(`${esc(groupLabel(ea))} — ${esc(ea.name)}`, 'Race checker sheet', `Lanes: ${relayKey(ea)}`, `<table class="relay"><thead><tr><th class="lane">Lane</th><th>House</th><th>Runners</th><th class="box">Time</th><th class="box">Place</th></tr></thead><tbody>${rows}</tbody></table>`);
     });
   } else if (kind === 'md') {
     docTitle = 'Middle distance race sheets';
@@ -3718,7 +3734,7 @@ const printRaceSheets = (kind, { eventActivities, students, selections, houseCol
           const lane = sprintLane(r);
           row.sprint.push({ name: ea.name, heat: r.heat, lane });
           if (r.heat < row.sortHeat || (r.heat === row.sortHeat && lane < row.sortLane)) { row.sortHeat = r.heat; row.sortLane = lane; }
-        } else if (t === 'relay') row.relay = role === 'in' ? `Lane ${relayLane(r.student.house)}` : 'Reserve';
+        } else if (t === 'relay') row.relay = role === 'in' ? `Lane ${relayLane(r.student.house, ea)}` : 'Reserve';
         else row.md = role === 'in' ? `${esc(ea.name)}` : `Reserve`;
       });
     });
@@ -3735,7 +3751,7 @@ const printRaceSheets = (kind, { eventActivities, students, selections, houseCol
         }).join('');
         return `<div class="block"><div class="block-title">${esc(g.label)} <span class="count">${rows.length}</span></div><table class="cap"><thead><tr><th>Name</th><th>Class</th><th>Sprint</th><th>Relay</th><th>Middle distance</th></tr></thead><tbody>${body}</tbody></table></div>`;
       }).join('');
-      return page(`${dot(h)}${esc(h)} — House captain list`, 'Sprint heats & lanes, relays and middle distance · * = championship heat', `Sprint lanes: ${laneKey}<br>Relays: ${relayKey}`, sections || '<p class="muted">No runners.</p>');
+      return page(`${dot(h)}${esc(h)} — House captain list`, 'Sprint heats & lanes, relays and middle distance · * = championship heat', `Sprint lanes: ${laneKey}<br>Relay lanes change per age group (organiser's list)`, sections || '<p class="muted">No runners.</p>');
     });
   }
 
