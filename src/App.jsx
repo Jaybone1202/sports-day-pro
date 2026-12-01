@@ -3609,6 +3609,179 @@ const ChecklistModule = ({ user, showToast, onBack }) => {
 };
 
 // ==========================================
+// RACE SHEETS — printable lane lists for race checkers (one page per age+gender) and house captains
+// Sprint lanes: houses in blocks of SPRINT_HEAT_GROUP (Disa 1–3, Protea 4–6, Erica 7–9), the house's
+// fastest in its lowest lane. Relays: one lane per house in the same order (Disa 1, Protea 2, Erica 3).
+// Middle distance: no lanes.
+// ==========================================
+const LANE_HOUSE_ORDER = ['disa', 'protea', 'erica'];
+const printRaceSheets = (kind, { eventActivities, students, selections, houseColors }) => {
+  const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const houses = [...new Set((students || []).map(s => s.house).filter(Boolean))].sort((a, b) => {
+    const ia = LANE_HOUSE_ORDER.indexOf(a.toLowerCase()), ib = LANE_HOUSE_ORDER.indexOf(b.toLowerCase());
+    return ((ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib)) || a.localeCompare(b);
+  });
+  const hIdx = h => houses.indexOf(h);
+  const sprintLane = r => hIdx(r.student.house) * SPRINT_HEAT_GROUP + ((r.houseRank - 1) % SPRINT_HEAT_GROUP) + 1;
+  const relayLane = h => hIdx(h) + 1;
+  const laneKey = houses.map((h, i) => `${esc(h)} ${i * SPRINT_HEAT_GROUP + 1}–${(i + 1) * SPRINT_HEAT_GROUP}`).join(' · ');
+  const relayKey = houses.map((h, i) => `${esc(h)} lane ${i + 1}`).join(' · ');
+  const dot = h => `<span class="dot" style="background:${esc(houseColors?.[h] || '#94a3b8')}"></span>`;
+  const nm = s => `${esc(s.first_name)} ${esc(s.last_name)}`;
+  const ageNum = ag => parseInt((ag || '').match(/\d+/)?.[0] || '99', 10);
+  const genderRank = g => (/^(girls?|female)$/i.test(g || '') ? 0 : 1);
+  const groupLabel = ea => `${(ea.age_group || '').trim()} ${(ea.gender || '').trim()}`.trim();
+  const typeOf = ea => isRelayEaOf(ea) ? 'relay' : isTrackEaOf(ea) ? 'sprint' : ea.activity_type === 'long_distance' ? 'md' : null;
+
+  // One event activity per name/age/gender (a school can have several events), in age then girls-first order
+  const seen = new Set();
+  const eas = (eventActivities || []).filter(ea => {
+    if (!typeOf(ea)) return false;
+    const k = `${ea.name}|${normAg(ea.age_group)}|${(ea.gender || '').toLowerCase()}`;
+    if (seen.has(k)) return false;
+    seen.add(k); return true;
+  }).sort((a, b) => (ageNum(a.age_group) - ageNum(b.age_group)) || (genderRank(a.gender) - genderRank(b.gender)) || a.name.localeCompare(b.name));
+  const entriesOf = ea => (selections[ea.id] || []).filter(r => r.student);
+  const limitOf = ea => isRelayEaOf(ea) ? (ea.participants_per_house || 4) : (ea.participants_per_house || null);
+  const roleOf = (ea, r) => {
+    const t = typeOf(ea);
+    if (t === 'sprint') return r.heat != null ? 'in' : null;
+    if (r.selected) return 'in';
+    const lim = limitOf(ea);
+    return lim && r.houseRank === lim + 1 ? 'reserve' : null;
+  };
+
+  const page = (title, sub, key, body) => `<section class="page"><div class="doc-header"><div><div class="doc-title">${title}</div><div class="doc-sub">${sub}</div></div><div class="doc-meta">${key}</div></div>${body}</section>`;
+  let pages = [];
+  let docTitle = '';
+
+  if (kind === 'sprint') {
+    docTitle = 'Sprint race sheets';
+    pages = eas.filter(ea => typeOf(ea) === 'sprint').map(ea => {
+      const entries = entriesOf(ea).filter(r => r.heat != null);
+      if (!entries.length) return '';
+      const heats = [...new Set(entries.map(r => r.heat))].sort((a, b) => a - b);
+      const lanes = houses.length * SPRINT_HEAT_GROUP;
+      const blocks = heats.map(h => {
+        const byLane = {};
+        entries.filter(r => r.heat === h).forEach(r => { byLane[sprintLane(r)] = r; });
+        const rows = Array.from({ length: lanes }, (_, i) => {
+          const r = byLane[i + 1];
+          return r
+            ? `<tr><td class="lane">${i + 1}</td><td class="name">${nm(r.student)}</td><td class="house">${dot(r.student.house)}${esc(r.student.house)}</td><td class="cls">${esc(r.student.class)}</td><td class="box"></td></tr>`
+            : `<tr class="empty"><td class="lane">${i + 1}</td><td class="name">—</td><td></td><td></td><td class="box"></td></tr>`;
+        }).join('');
+        return `<div class="block"><div class="block-title">Heat ${h}${h === 1 ? ' <span class="tag">Championship</span>' : ''}</div><table><thead><tr><th class="lane">Lane</th><th>Name</th><th>House</th><th>Class</th><th class="box">Place</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+      }).join('');
+      return page(`${esc(groupLabel(ea))} — ${esc(ea.name)}`, `Race checker sheet · ${heats.length} heat${heats.length !== 1 ? 's' : ''}`, `Lanes: ${laneKey}`, `<div class="grid">${blocks}</div>`);
+    });
+  } else if (kind === 'relay') {
+    docTitle = 'Relay race sheets';
+    pages = eas.filter(ea => typeOf(ea) === 'relay').map(ea => {
+      const entries = entriesOf(ea);
+      if (!entries.length) return '';
+      const rows = houses.map(h => {
+        const team = entries.filter(r => r.student.house === h);
+        const runners = team.filter(r => roleOf(ea, r) === 'in').map(r => `<div>${nm(r.student)} <span class="muted">${esc(r.student.class)}</span></div>`).join('') || '<span class="muted">No team</span>';
+        const res = team.filter(r => roleOf(ea, r) === 'reserve').map(r => `${nm(r.student)} <span class="muted">${esc(r.student.class)}</span>`).join(', ');
+        return `<tr><td class="lane big">${relayLane(h)}</td><td class="house">${dot(h)}<b>${esc(h)}</b></td><td class="name">${runners}${res ? `<div class="muted small">Reserve: ${res}</div>` : ''}</td><td class="box"></td><td class="box"></td></tr>`;
+      }).join('');
+      return page(`${esc(groupLabel(ea))} — ${esc(ea.name)}`, 'Race checker sheet', `Lanes: ${relayKey}`, `<table class="relay"><thead><tr><th class="lane">Lane</th><th>House</th><th>Runners</th><th class="box">Time</th><th class="box">Place</th></tr></thead><tbody>${rows}</tbody></table>`);
+    });
+  } else if (kind === 'md') {
+    docTitle = 'Middle distance race sheets';
+    pages = eas.filter(ea => typeOf(ea) === 'md').map(ea => {
+      const entries = entriesOf(ea);
+      const runners = entries.filter(r => roleOf(ea, r) === 'in').sort((a, b) => (hIdx(a.student.house) - hIdx(b.student.house)) || (a.houseRank - b.houseRank));
+      if (!runners.length) return '';
+      const rows = runners.map((r, i) => `<tr><td class="lane">${i + 1}</td><td class="name">${nm(r.student)}</td><td class="house">${dot(r.student.house)}${esc(r.student.house)}</td><td class="cls">${esc(r.student.class)}</td><td class="box"></td><td class="box"></td></tr>`).join('');
+      const reserves = entries.filter(r => roleOf(ea, r) === 'reserve').sort((a, b) => hIdx(a.student.house) - hIdx(b.student.house));
+      const resHtml = reserves.length ? `<p class="reserves"><b>Reserves:</b> ${reserves.map(r => `${nm(r.student)} (${esc(r.student.house)})`).join(' · ')}</p>` : '';
+      return page(`${esc(groupLabel(ea))} — ${esc(ea.name)}`, `Race checker sheet · ${runners.length} runners`, 'No lanes', `<table><thead><tr><th class="lane">#</th><th>Name</th><th>House</th><th>Class</th><th class="box">Time</th><th class="box">Place</th></tr></thead><tbody>${rows}</tbody></table>${resHtml}`);
+    });
+  } else if (kind === 'captains') {
+    docTitle = 'House captain lists';
+    // Per house: one row per child per age+gender group, with their sprint heat/lane, relay and middle distance
+    const groups = new Map(); // groupKey -> { label, order, rows: Map(student_id -> row) }
+    eas.forEach(ea => {
+      const t = typeOf(ea);
+      const gk = `${ageNum(ea.age_group)}|${genderRank(ea.gender)}|${groupLabel(ea)}`;
+      if (!groups.has(gk)) groups.set(gk, { label: groupLabel(ea), rows: new Map(), sprintNames: new Set() });
+      const g = groups.get(gk);
+      if (t === 'sprint') g.sprintNames.add(ea.name);
+      entriesOf(ea).forEach(r => {
+        const role = roleOf(ea, r);
+        if (!role) return;
+        if (!g.rows.has(r.student_id)) g.rows.set(r.student_id, { student: r.student, sprint: [], relay: '', md: '', sortHeat: 99, sortLane: 99 });
+        const row = g.rows.get(r.student_id);
+        if (t === 'sprint') {
+          const lane = sprintLane(r);
+          row.sprint.push({ name: ea.name, heat: r.heat, lane });
+          if (r.heat < row.sortHeat || (r.heat === row.sortHeat && lane < row.sortLane)) { row.sortHeat = r.heat; row.sortLane = lane; }
+        } else if (t === 'relay') row.relay = role === 'in' ? `Lane ${relayLane(r.student.house)}` : 'Reserve';
+        else row.md = role === 'in' ? `${esc(ea.name)}` : `Reserve`;
+      });
+    });
+    const groupList = [...groups.entries()].sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true })).map(([, g]) => g);
+    pages = houses.map(h => {
+      const sections = groupList.map(g => {
+        const rows = [...g.rows.values()].filter(r => r.student.house === h)
+          .sort((a, b) => (a.sortHeat - b.sortHeat) || (a.sortLane - b.sortLane) || byName(a.student, b.student));
+        if (!rows.length) return '';
+        const multi = g.sprintNames.size > 1;
+        const body = rows.map(r => {
+          const sp = r.sprint.map(s => `${multi ? esc(s.name) + ': ' : ''}Heat ${s.heat}${s.heat === 1 ? '*' : ''} · <b>Lane ${s.lane}</b>`).join('<br>') || '<span class="muted">—</span>';
+          return `<tr><td class="name">${nm(r.student)}</td><td class="cls">${esc(r.student.class)}</td><td>${sp}</td><td>${r.relay ? (r.relay === 'Reserve' ? '<span class="muted">Reserve</span>' : `<b>${r.relay}</b>`) : '<span class="muted">—</span>'}</td><td>${r.md ? (r.md === 'Reserve' ? '<span class="muted">Reserve</span>' : r.md) : '<span class="muted">—</span>'}</td></tr>`;
+        }).join('');
+        return `<div class="block"><div class="block-title">${esc(g.label)} <span class="count">${rows.length}</span></div><table class="cap"><thead><tr><th>Name</th><th>Class</th><th>Sprint</th><th>Relay</th><th>Middle distance</th></tr></thead><tbody>${body}</tbody></table></div>`;
+      }).join('');
+      return page(`${dot(h)}${esc(h)} — House captain list`, 'Sprint heats & lanes, relays and middle distance · * = championship heat', `Sprint lanes: ${laneKey}<br>Relays: ${relayKey}`, sections || '<p class="muted">No runners.</p>');
+    });
+  }
+
+  const body = pages.filter(Boolean).join('');
+  const css = `
+    *{box-sizing:border-box;margin:0;padding:0}
+    body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;background:#fff;color:#1e293b;padding:20px;font-size:11px;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+    .page{page-break-after:always;break-after:page}
+    .page:last-child{page-break-after:auto;break-after:auto}
+    .doc-header{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;border-bottom:3px solid #0ea5e9;padding-bottom:8px;margin-bottom:12px}
+    .doc-title{font-size:20px;font-weight:700;color:#0f172a;display:flex;align-items:center;gap:6px}
+    .doc-sub{font-size:11px;color:#64748b;margin-top:2px}
+    .doc-meta{text-align:right;font-size:10px;color:#475569;line-height:1.5}
+    .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px 14px}
+    .block{break-inside:avoid;page-break-inside:avoid;margin-bottom:10px}
+    .block-title{font-size:12px;font-weight:700;color:#0f172a;margin-bottom:3px;display:flex;align-items:center;gap:6px}
+    .tag{font-size:9px;font-weight:700;color:#15803d;background:#dcfce7;border-radius:4px;padding:1px 5px}
+    .count{font-size:9px;font-weight:600;color:#64748b;background:#f1f5f9;border-radius:4px;padding:1px 5px}
+    table{width:100%;border-collapse:collapse;border:1px solid #cbd5e1}
+    th{padding:3px 6px;border:1px solid #cbd5e1;font-size:9px;font-weight:700;color:#475569;text-align:left;background:#f1f5f9;text-transform:uppercase;letter-spacing:.04em}
+    td{padding:4px 6px;border:1px solid #e2e8f0;vertical-align:middle}
+    td.lane,th.lane{width:34px;text-align:center;font-weight:700}
+    td.lane.big{font-size:18px}
+    td.name{font-weight:600;color:#0f172a}
+    td.house{white-space:nowrap}
+    td.cls{color:#64748b;white-space:nowrap}
+    td.box,th.box{width:52px}
+    tr.empty td{color:#cbd5e1}
+    table.relay td{padding:8px 6px}
+    table.cap td{padding:3px 6px}
+    .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px;vertical-align:middle}
+    .doc-title .dot{width:12px;height:12px}
+    .muted{color:#94a3b8;font-weight:400}
+    .small{font-size:10px;margin-top:3px}
+    .reserves{margin-top:8px;font-size:10px;color:#475569}
+    @media print{body{padding:0}@page{size:A4;margin:10mm}}
+  `;
+  const win = window.open('', '_blank', 'width=1000,height=700');
+  if (!win) return false;
+  win.document.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>${docTitle}</title><style>${css}</style></head><body>${body || '<p style="color:#94a3b8;padding:20px">No runners found.</p>'}</body></html>`);
+  win.document.close(); win.focus();
+  win.onload = () => win.print();
+  return true;
+};
+
+// ==========================================
 // ATHLETES LIST MODULE — ranked athletes per event activity with selection cutoff
 // ==========================================
 const AthletesListModule = ({ user, showToast, onBack }) => {
@@ -3789,6 +3962,17 @@ const AthletesListModule = ({ user, showToast, onBack }) => {
             <Printer size={15}/> Print
           </button>
         </div>
+      </div>
+
+      <div className="flex items-center gap-2 flex-wrap hide-on-print p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50">
+        <span className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mr-1">Race sheets</span>
+        {[['sprint', 'Sprints'], ['relay', 'Relays'], ['md', 'Middle distance'], ['captains', 'House captains']].map(([k, label]) => (
+          <button key={k} disabled={isLoading} onClick={() => {
+            if (!printRaceSheets(k, { eventActivities, students, selections, houseColors }) && showToast) showToast('Allow pop-ups to print', 'error');
+          }} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 text-slate-700 dark:text-slate-200 hover:bg-sky-50 hover:border-sky-300 dark:hover:bg-slate-600 disabled:opacity-50 transition-colors">
+            <Printer size={14}/> {label}
+          </button>
+        ))}
       </div>
 
       <div className="flex gap-2 flex-wrap hide-on-print">
