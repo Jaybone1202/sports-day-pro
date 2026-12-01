@@ -8302,12 +8302,14 @@ const ORGANISER_NAV_GROUPS = [
       { view: 'flags',     icon: AlertCircle, label: 'Staff flags'    },
     ],
   },
-  {
-    label: 'Results',
-    items: [
-      { view: 'records', icon: Medal, label: 'Records' },
-    ],
-  },
+  // Records board (historical_records) hidden for sports day 2026 — it isn't the Planning records list,
+  // and its "Clear all" also deletes event_records. Route #/organiser/records still exists.
+  // {
+  //   label: 'Results',
+  //   items: [
+  //     { view: 'records', icon: Medal, label: 'Records' },
+  //   ],
+  // },
 ];
 // Flat list kept for any code that still iterates all nav items
 const ORGANISER_NAV = ORGANISER_NAV_GROUPS.flatMap(g => g.items);
