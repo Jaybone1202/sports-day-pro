@@ -2975,6 +2975,8 @@ const LiveStandingsModule = ({ user, showToast }) => {
   const [schoolName, setSchoolName]     = useState('');
   const [lastRefreshed, setLastRefreshed] = useState(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [sortMode, setSortMode]         = useState('event'); // 'event' | 'latest' | 'name'
+  const [search, setSearch]             = useState('');
 
   useEffect(() => {
     const fetchEventsAndColors = async () => {
@@ -3022,6 +3024,8 @@ const LiveStandingsModule = ({ user, showToast }) => {
             : `${r.result_value}${relay || act?.activity_type === 'track' ? 's' : (act?.unit && act.unit !== 'minutes' ? act.unit : 'm')}`;
           const name = `${sd.first_name || 'Unknown'} ${sd.last_name || ''}`.trim();
           const house = sd.house || 'Unassigned';
+          // Sort keys: event (age, girls first, name), place within the event, child's surname
+          const sortKeys = { ageN: parseInt((act?.age_group || '').match(/\d+/)?.[0] || '99', 10), genderR: /^(girls?|female)$/i.test(act?.gender || '') ? 0 : 1, actName: act?.name || '', place: r.place ?? null, heat: r.heat ?? 0, perf: (relay || ['track', 'long_distance'].includes(act?.activity_type) || act?.higher_is_better === false) ? (v || 0) : -(v || 0), surname: `${sd.last_name || ''} ${sd.first_name || ''}`.trim(), order: rows.length };
           if (relay) {
             const key = `${r.event_activity_id}|${house}`;
             const team = relayTeams.get(key);
@@ -3029,14 +3033,15 @@ const LiveStandingsModule = ({ user, showToast }) => {
               team.runners.push(name);
               team.points = Math.max(team.points, r.calculated_points || 0);
               team.isRecord = team.isRecord || r.is_new_record;
+              if (r.place != null && (team.place == null || r.place < team.place)) team.place = r.place;
               return;
             }
-            const row = { id: r.id, event: `${act?.age_group} ${act?.gender} ${act?.name}`, time: timeStr, winner: `${house} relay team`, runners: [name], house, houseColor: getHouseColor(sd.house, houseColors), metric: metricDisplay, isRecord: r.is_new_record, points: r.calculated_points || 0 };
+            const row = { id: r.id, event: `${act?.age_group} ${act?.gender} ${act?.name}`, time: timeStr, winner: `${house} relay team`, runners: [name], house, houseColor: getHouseColor(sd.house, houseColors), metric: metricDisplay, isRecord: r.is_new_record, points: r.calculated_points || 0, ...sortKeys, surname: `${house} relay` };
             relayTeams.set(key, row);
             rows.push(row);
             return;
           }
-          rows.push({ id: r.id, event: `${act?.age_group} ${act?.gender} ${act?.name}`, time: timeStr, winner: name, house, houseColor: getHouseColor(sd.house, houseColors), metric: metricDisplay, isRecord: r.is_new_record, points: r.calculated_points || 0, placing: r.placing });
+          rows.push({ id: r.id, event: `${act?.age_group} ${act?.gender} ${act?.name}`, time: timeStr, winner: name, house, houseColor: getHouseColor(sd.house, houseColors), metric: metricDisplay, isRecord: r.is_new_record, points: r.calculated_points || 0, placing: r.placing, ...sortKeys });
         });
         setRecentResults(rows);
       } catch (e) { console.error(e); } finally { setIsLoading(false); setIsRefreshing(false); setLastRefreshed(new Date()); }
@@ -3093,6 +3098,17 @@ const LiveStandingsModule = ({ user, showToast }) => {
     </div>
   );
 
+
+  // Event order: age, girls before boys, event name; then place (later sprint heats after, by heat and time), name
+  const byEventThenPlace = (a, b) => (a.ageN - b.ageN) || (a.genderR - b.genderR) || a.actName.localeCompare(b.actName)
+    || ((a.place ?? 999) - (b.place ?? 999)) || (a.heat - b.heat) || (a.perf - b.perf) || (b.points - a.points) || a.winner.localeCompare(b.winner);
+  const shownResults = (() => {
+    const q = search.trim().toLowerCase();
+    const list = q ? recentResults.filter(r => [r.winner, r.house, r.event, ...(r.runners || [])].some(x => (x || '').toLowerCase().includes(q))) : recentResults;
+    if (sortMode === 'latest') return [...list].sort((a, b) => a.order - b.order);
+    if (sortMode === 'name') return [...list].sort((a, b) => a.surname.localeCompare(b.surname) || byEventThenPlace(a, b));
+    return [...list].sort(byEventThenPlace);
+  })();
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-700 pb-4 hide-on-print">
@@ -3212,13 +3228,13 @@ const LiveStandingsModule = ({ user, showToast }) => {
         {/* Results by activity */}
         {(() => {
           const grouped = {};
-          recentResults.forEach(r => {
+          [...recentResults].sort(byEventThenPlace).forEach(r => {
             if (!grouped[r.event]) grouped[r.event] = [];
             grouped[r.event].push(r);
           });
           const ordinals = ['1st', '2nd', '3rd'];
           return Object.entries(grouped).map(([eventLabel, rows]) => {
-            const sorted = [...rows].sort((a, b) => b.points - a.points);
+            const sorted = rows;
             return (
               <div key={eventLabel} className="print-avoid-break" style={{ marginBottom: '18px' }}>
                 <h3 style={{ fontSize: '12px', fontWeight: 700, margin: '0 0 0', borderBottom: '1px solid #0f172a', paddingBottom: '3px', fontFamily: 'Arial, sans-serif' }}>{eventLabel}</h3>
@@ -3265,14 +3281,28 @@ const LiveStandingsModule = ({ user, showToast }) => {
           </div>
           <div className="lg:col-span-8 space-y-4 print-full-width mt-8 lg:mt-0">
             <h3 className="font-bold text-slate-900 dark:text-slate-200 uppercase tracking-widest text-sm flex items-center gap-2 mb-4"><ClipboardList size={16} className="text-blue-500"/> Complete Results</h3>
-            {recentResults.length === 0 ? (
+            {recentResults.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Find a child, house or event…"
+                  className="flex-1 min-w-[180px] px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-xl text-sm bg-white dark:bg-slate-700 dark:text-white outline-none focus:ring-2 focus:ring-sky-500"/>
+                <div className="flex rounded-xl border border-slate-200 dark:border-slate-600 overflow-hidden text-sm font-semibold">
+                  {[['event', 'By event'], ['name', 'By name'], ['latest', 'Latest']].map(([k, label]) => (
+                    <button key={k} onClick={() => setSortMode(k)}
+                      className={`px-3 py-2 transition-colors ${sortMode === k ? 'bg-sky-500 text-white' : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700'}`}>{label}</button>
+                  ))}
+                </div>
+              </div>
+            )}
+            {recentResults.length > 0 && shownResults.length === 0 ? (
+              <div className="text-center py-8 text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-slate-700 rounded-lg bg-slate-50 dark:bg-slate-800/50">No results match “{search}”.</div>
+            ) : recentResults.length === 0 ? (
               <div className="text-center py-12 text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-slate-700 rounded-lg bg-slate-50 dark:bg-slate-800/50">No results recorded for this event.</div>
             ) : (
               <div className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl overflow-hidden shadow-sm">
                 <table className="w-full text-sm text-left">
                   <thead className="bg-slate-50 dark:bg-slate-700/60 text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-600"><tr><th className="px-4 py-3 font-semibold">Event</th><th className="px-4 py-3 font-semibold">Student</th><th className="px-4 py-3 font-semibold">House</th><th className="px-4 py-3 font-semibold text-center">Pts</th><th className="px-4 py-3 font-semibold text-right">Result</th></tr></thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-700">
-                    {recentResults.map(r => (
+                    {shownResults.map(r => (
                       <tr key={r.id} className="hover:bg-slate-50 dark:hover:bg-slate-700/30">
                         <td className="px-4 py-3 font-medium text-slate-900 dark:text-white">{r.event}</td>
                         <td className="px-4 py-3 text-slate-700 dark:text-slate-300">{r.winner}{r.runners && <div className="text-xs text-slate-400 dark:text-slate-500 mt-0.5">{r.runners.join(', ')}</div>}</td>
